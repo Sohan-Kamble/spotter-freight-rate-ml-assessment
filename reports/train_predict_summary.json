@@ -1,0 +1,37 @@
+{
+  "profile": "standard",
+  "n_clean_train": 47323,
+  "n_validation": 12000,
+  "val_pred_min": 196.52468969092678,
+  "val_pred_mean": 2415.592360266873,
+  "val_pred_max": 7160.8839035069595,
+  "dec_pred_min": 841.6778562617038,
+  "dec_pred_mean": 863.518926920393,
+  "dec_pred_max": 888.2360189278932,
+  "final_blend_weights": {
+    "GAM_EB": 0.08000000000000072,
+    "LGBM_Smooth_EB": 0.049999999999999954,
+    "XGB_CUDA_EB": 0.06499999999999996,
+    "CatBoost_EB": 0.16200933495581102,
+    "PyTorch_GAMResNet_EB": 0.6429906650441884
+  },
+  "roll_opt_weights": {
+    "GAM_EB": 0.05000000000000101,
+    "LGBM_Smooth_EB": 0.04999999999999993,
+    "XGB_CUDA_EB": 0.04999999999999993,
+    "CatBoost_EB": 0.16715619279401572,
+    "PyTorch_GAMResNet_EB": 0.6828438072059834
+  },
+  "pure_oof_weights": {
+    "GAM_EB": 0.8573439771068122,
+    "LGBM_Smooth_EB": 3.139153433723285e-13,
+    "XGB_CUDA_EB": 2.715230384281453e-13,
+    "CatBoost_EB": 3.851350661998598e-13,
+    "PyTorch_GAMResNet_EB": 0.14265602289221718
+  },
+  "oof_ensemble_rmse": 40.617392369857974,
+  "oof_ensemble_mae": 27.825029990206584,
+  "oof_ensemble_log_rmse": 0.014899283258634325,
+  "oof_ensemble_mape_pct": 1.1831687119534302,
+  "elapsed_sec": 336.0
+}

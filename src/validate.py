@@ -1,0 +1,266 @@
+"""Comprehensive multi-axis validation suite matching Spotter evaluation conditions.
+
+Evaluates:
+1. Rolling Temporal + Unseen-City Holdouts (Roll1/Roll2/Roll3):
+   - Simulates strict forward temporal split AND 8 held-out unseen cities (~12% loads).
+   - Evaluates Leave-One-Roll-Out (LORO) out-of-sample blend weight calibration.
+2. 8-Fold Leave-8-Cities-Out Spatial GroupKFold across all 64 cities (with Duan smearing).
+3. Cross-validated OOF evaluation & Huber outlier filter verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import Ridge
+
+from src.cleaning import (
+    CovariateCleaner,
+    add_calendar_features,
+    compute_huber_clean_mask,
+    prepare_target_columns,
+)
+from src.features import SemiParametricBasis
+from src.models import (
+    DEFAULT_RIDGE_ALPHA,
+    ROLL_PRIOR_WEIGHTS,
+    blend_predictions_in_dollars,
+    evaluate_predictions,
+    fit_predict_all_families,
+    optimize_simplex_weights,
+)
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+REPORTS_DIR = ROOT_DIR / "reports"
+
+# Recorded V1 baseline benchmarks prior to V2 upgrades (smearing, lc=100, alpha=0.75, 3-seed NN, LORO weights)
+V1_BASELINE_METRICS = {
+    "rolling_all_rmse_ensemble": 42.601,
+    "rolling_seen_rmse_ensemble": 40.491,
+    "rolling_unseen_rmse_ensemble": 48.042,
+    "rolling_best_single_rmse": 42.560,
+    "rolling_best_single_unseen": 47.948,
+    "spatial_8fold_unseen_rmse": 47.874,
+    "oof_10fold_ensemble_rmse": 40.620,
+}
+
+
+def run_rolling_temporal_spatial_cv(
+    raw: pd.DataFrame,
+    eval_clean_mask: np.ndarray,
+    profile: str = "standard",
+    use_gpu: bool = True,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Run 3 rolling forward holdouts paired with 8 unseen cities and LORO blend validation."""
+    rng = np.random.default_rng(seed)
+    all_cities = sorted(raw["pickup"].unique())
+    unseen_cities = set(rng.choice(all_cities, size=8, replace=False))
+
+    rolling_specs = [
+        ("Roll1_JanJun_to_JulAug", [1, 2, 3, 4, 5, 6], [7, 8]),
+        ("Roll2_JanJul_to_AugSep", [1, 2, 3, 4, 5, 6, 7], [8, 9]),
+        ("Roll3_JanAug_to_SepOct", [1, 2, 3, 4, 5, 6, 7, 8], [9, 10]),
+    ]
+
+    split_cache = []
+    for split_name, train_months, val_months in rolling_specs:
+        print(f"\n=== {split_name} (8 Unseen Cities Held Out, profile={profile}) ===")
+        tr_sub = raw[
+            raw["month"].isin(train_months)
+            & ~raw["pickup"].isin(unseen_cities)
+            & ~raw["delivery"].isin(unseen_cities)
+        ].copy()
+        va_sub = raw[raw["month"].isin(val_months) & eval_clean_mask].copy().reset_index(drop=True)
+
+        cleaner = CovariateCleaner.fit(tr_sub)
+        tr_cov = prepare_target_columns(cleaner.transform(tr_sub, split_daily_from_self=True))
+        tr_mask = compute_huber_clean_mask(tr_cov, threshold=0.25)
+        tr_clean = tr_cov[tr_mask].copy().reset_index(drop=True)
+
+        va_clean = prepare_target_columns(cleaner.transform(va_sub, split_daily_from_self=True))
+        va_is_unseen = (
+            va_clean["pickup"].isin(unseen_cities) | va_clean["delivery"].isin(unseen_cities)
+        ).to_numpy()
+
+        _, eval_logs, _ = fit_predict_all_families(
+            tr_clean, [va_clean], n_folds=5, profile=profile, use_gpu=use_gpu, seed=seed
+        )
+
+        y_va = va_clean["posted_rate"].to_numpy(dtype=float)
+        d_va = va_clean["distance"].to_numpy(dtype=float)
+        family_names = list(eval_logs.keys())
+        eval_map_va = {k: eval_logs[k][0] for k in family_names}
+        rate_mat = np.column_stack([np.exp(eval_map_va[k]) * d_va for k in family_names])
+
+        split_cache.append(
+            {
+                "split": split_name,
+                "family_names": family_names,
+                "eval_map": eval_map_va,
+                "rate_mat": rate_mat,
+                "y_va": y_va,
+                "d_va": d_va,
+                "va_is_unseen": va_is_unseen,
+            }
+        )
+
+    # Calibrate out-of-time + unseen-city optimal simplex blend via Leave-One-Roll-Out (LORO)
+    family_names = split_cache[0]["family_names"]
+    equal_w = {k: 1.0 / len(family_names) for k in family_names}
+
+    # Global Rolling-validated blend weights (min_weight=0.05 preserves multi-family diversity)
+    all_rates = np.vstack([c["rate_mat"] for c in split_cache])
+    all_y = np.concatenate([c["y_va"] for c in split_cache])
+    roll_opt_weights = optimize_simplex_weights(
+        all_rates, all_y, family_names, min_weight=0.05, reg_l2_uniform=0.0
+    )
+
+    records = []
+    for idx, c in enumerate(split_cache):
+        other_rates = np.vstack([s["rate_mat"] for j, s in enumerate(split_cache) if j != idx])
+        other_y = np.concatenate([s["y_va"] for j, s in enumerate(split_cache) if j != idx])
+        loro_w = optimize_simplex_weights(
+            other_rates, other_y, family_names, min_weight=0.05, reg_l2_uniform=0.0
+        )
+
+        d_va = c["d_va"]
+        y_va = c["y_va"]
+        va_is_unseen = c["va_is_unseen"]
+        eval_map_va = c["eval_map"]
+
+        candidates = {
+            **{k: np.exp(eval_map_va[k]) * d_va for k in family_names},
+            "Ensemble_Equal": blend_predictions_in_dollars(eval_map_va, equal_w, d_va),
+            "Ensemble_RollPrior": blend_predictions_in_dollars(
+                eval_map_va, ROLL_PRIOR_WEIGHTS, d_va
+            ),
+            "Ensemble_LORO": blend_predictions_in_dollars(eval_map_va, loro_w, d_va),
+        }
+
+        print(f"\n--- {c['split']} Summary ---")
+        for m_name, preds in candidates.items():
+            m_all = evaluate_predictions(y_va, preds)
+            m_seen = evaluate_predictions(y_va[~va_is_unseen], preds[~va_is_unseen])
+            m_unseen = evaluate_predictions(y_va[va_is_unseen], preds[va_is_unseen])
+            print(
+                f"  {m_name:22s} | ALL={m_all['rmse']:6.2f} | MAE={m_all['mae']:5.2f} "
+                f"| Seen={m_seen['rmse']:6.2f} | Unseen={m_unseen['rmse']:6.2f}"
+            )
+            records.append(
+                {
+                    "split": c["split"],
+                    "model": m_name,
+                    "all_rmse": m_all["rmse"],
+                    "all_mae": m_all["mae"],
+                    "all_log_rmse": m_all["log_rmse"],
+                    "seen_rmse": m_seen["rmse"],
+                    "unseen_rmse": m_unseen["rmse"],
+                    "n_val": len(y_va),
+                    "unseen_pct": float(va_is_unseen.mean() * 100.0),
+                }
+            )
+
+    return pd.DataFrame(records), roll_opt_weights
+
+
+def run_spatial_group_kfold(clean_df: pd.DataFrame, seed: int = 42) -> float:
+    """Evaluate 8-Fold Leave-8-Cities-Out RMSE across all 64 training cities (with Duan smearing)."""
+    cities = sorted(clean_df["pickup"].unique())
+    rng = np.random.default_rng(seed)
+    shuffled = rng.permutation(cities)
+    fold_map = {c: i % 8 for i, c in enumerate(shuffled)}
+
+    preds_all, trues_all = [], []
+    for f_idx in range(8):
+        va_mask = (clean_df["pickup"].map(fold_map) == f_idx) | (
+            clean_df["delivery"].map(fold_map) == f_idx
+        )
+        tr_f = clean_df[~va_mask].copy().reset_index(drop=True)
+        va_f = clean_df[va_mask].copy().reset_index(drop=True)
+
+        basis = SemiParametricBasis.fit(tr_f)
+        Xc_tr, Xs_tr = basis.transform(tr_f)
+        Xc_va, Xs_va = basis.transform(va_f)
+
+        reg = Ridge(alpha=DEFAULT_RIDGE_ALPHA).fit(
+            np.hstack([Xc_tr, Xs_tr]), tr_f["log_rpm"].to_numpy(dtype=float)
+        )
+        r_tr = tr_f["log_rpm"].to_numpy(dtype=float) - reg.predict(np.hstack([Xc_tr, Xs_tr]))
+        smear = float(np.mean(np.exp(np.clip(r_tr, -0.5, 0.5))))
+        pred_log = reg.predict(np.hstack([Xc_va, Xs_va]))
+        preds_all.append(np.exp(pred_log) * smear * va_f["distance"].to_numpy(dtype=float))
+        trues_all.append(va_f["posted_rate"].to_numpy(dtype=float))
+
+    return float(evaluate_predictions(np.concatenate(trues_all), np.concatenate(preds_all))["rmse"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run multi-axis temporal + unseen-city validation.")
+    parser.add_argument(
+        "--profile",
+        choices=["standard", "40gb_gpu"],
+        default="standard",
+        help="Compute profile: 'standard' (local GPU+CPU) or '40gb_gpu' (8-seed CUDA + GPU CatBoost).",
+    )
+    args = parser.parse_args()
+
+    t0 = time.time()
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    raw = add_calendar_features(pd.read_csv(ROOT_DIR / "train-test.csv"))
+    cleaner_global = CovariateCleaner.fit(raw)
+    raw_cov = prepare_target_columns(cleaner_global.transform(raw, split_daily_from_self=True))
+    eval_clean_mask = compute_huber_clean_mask(raw_cov, threshold=0.25)
+    n_clean = int(eval_clean_mask.sum())
+    n_outliers = int((~eval_clean_mask).sum())
+    print(
+        f"Dataset loaded: {len(raw):,} rows | Huber clean={n_clean:,} | "
+        f"Corrupted outliers={n_outliers} ({n_outliers / len(raw) * 100:.2f}%)"
+    )
+
+    rolling_df, roll_opt_weights = run_rolling_temporal_spatial_cv(
+        raw, eval_clean_mask, profile=args.profile
+    )
+    summary_rolling = (
+        rolling_df.groupby("model")[
+            ["all_rmse", "all_mae", "seen_rmse", "unseen_rmse", "all_log_rmse"]
+        ]
+        .mean()
+        .sort_values("all_rmse")
+    )
+    print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS (V2) ===")
+    print(summary_rolling.round(3).to_string())
+
+    print("\nRoll-Validated Optimal Simplex Weights (min_weight=0.05):")
+    for k, w in roll_opt_weights.items():
+        print(f"  {k:22s}: {w:.4f}")
+
+    clean_df = raw_cov[eval_clean_mask].copy().reset_index(drop=True)
+    spatial_rmse = run_spatial_group_kfold(clean_df)
+    print(f"\n=== 8-FOLD LEAVE-8-CITIES-OUT SPATIAL RMSE (ALL 64 CITIES) ===\n  V2 GAM Spatial Potential: ${spatial_rmse:.3f} (V1: ${V1_BASELINE_METRICS['spatial_8fold_unseen_rmse']:.3f})")
+
+    rolling_df.to_csv(REPORTS_DIR / "rolling_validation_metrics.csv", index=False)
+    summary_rolling.to_csv(REPORTS_DIR / "rolling_validation_summary.csv")
+    meta = {
+        "profile": args.profile,
+        "n_total_train": len(raw),
+        "n_clean_train": n_clean,
+        "n_corrupted_outliers": n_outliers,
+        "spatial_8fold_unseen_rmse": spatial_rmse,
+        "roll_opt_weights": roll_opt_weights,
+        "v1_baseline": V1_BASELINE_METRICS,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    (REPORTS_DIR / "validation_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"\nSaved validation outputs to {REPORTS_DIR} in {time.time() - t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,24 @@
+{
+  "profile": "standard",
+  "n_total_train": 48000,
+  "n_clean_train": 47323,
+  "n_corrupted_outliers": 677,
+  "spatial_8fold_unseen_rmse": 47.880324002409345,
+  "roll_opt_weights": {
+    "GAM_EB": 0.05000000000000101,
+    "LGBM_Smooth_EB": 0.04999999999999993,
+    "XGB_CUDA_EB": 0.04999999999999993,
+    "CatBoost_EB": 0.16715619279401572,
+    "PyTorch_GAMResNet_EB": 0.6828438072059834
+  },
+  "v1_baseline": {
+    "rolling_all_rmse_ensemble": 42.601,
+    "rolling_seen_rmse_ensemble": 40.491,
+    "rolling_unseen_rmse_ensemble": 48.042,
+    "rolling_best_single_rmse": 42.56,
+    "rolling_best_single_unseen": 47.948,
+    "spatial_8fold_unseen_rmse": 47.874,
+    "oof_10fold_ensemble_rmse": 40.62
+  },
+  "elapsed_sec": 269.2
+}

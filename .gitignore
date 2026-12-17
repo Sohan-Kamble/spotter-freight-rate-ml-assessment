@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+catboost_info/
+.pytest_cache/
+.DS_Store
+reports/oof_diagnostics.npz
+reports/Spotter_ML_Assessment_Report.pdf
+reports/Spotter_ML_Assessment_Report.docx
