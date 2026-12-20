@@ -1,24 +1,29 @@
-"""Generate diagnostic figures and formatted PDF & DOCX assessment reports."""
+"""Generate diagnostic figures and the formatted PDF assessment report."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-import pymupdf
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from docx import Document
-from docx.shared import Inches, Pt, RGBColor
+import pymupdf
 from sklearn.preprocessing import SplineTransformer
 
-from src.cleaning import CovariateCleaner, add_calendar_features, compute_huber_clean_mask, prepare_target_columns
+from src.cleaning import (
+    CovariateCleaner,
+    add_calendar_features,
+    compute_huber_clean_mask,
+    prepare_target_columns,
+)
 from src.features import _geo_basis
 from src.models import solve_exact_lmm
+from src.validate import compute_naive_tree_rolling_rmse
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -26,12 +31,76 @@ REPORTS_DIR = ROOT_DIR / "reports"
 SCORER_DIR = ROOT_DIR / "scorer_results"
 
 
+def build_split_design_figure(roll_unseen_pct: float, out_path: Path) -> None:
+    """Create timeline + spatial holdout diagram illustrating train, validation, and rolling splits."""
+    fig, ax = plt.subplots(figsize=(11.5, 2.75), dpi=150, facecolor="white")
+    teal = "#064A56"
+    steel = "#4B86B4"
+    amber = "#D97706"
+    slate = "#CBD5E1"
+
+    rows = [
+        ("Dataset Split", [(0, 10, teal, "train-test.csv (48,000 rows, 64 cities)"), (10, 2, amber, "validation.csv\n(12k, 72 cities)")]),
+        ("Roll 1", [(0, 6, steel, "Train Jan–Jun (56 cities)"), (6, 2, amber, "Holdout Jul–Aug")]),
+        ("Roll 2", [(0, 7, steel, "Train Jan–Jul (56 cities)"), (7, 2, amber, "Holdout Aug–Sep")]),
+        ("Roll 3", [(0, 8, steel, "Train Jan–Aug (56 cities)"), (8, 2, amber, "Holdout Sep–Oct")]),
+    ]
+
+    for idx, (label, segs) in enumerate(rows):
+        y = len(rows) - 1 - idx
+        if idx > 0:
+            ax.barh(y, 12, left=0, height=0.52, color=slate, alpha=0.25, edgecolor="none")
+        for start, width, col, txt in segs:
+            ax.barh(y, width, left=start, height=0.54, color=col, edgecolor="white", linewidth=1.2)
+            ax.text(
+                start + width / 2.0,
+                y,
+                txt,
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=7.3 if width == 2 else 7.8,
+                fontweight="bold",
+            )
+        ax.text(-0.2, y, label, ha="right", va="center", fontsize=8.8, fontweight="bold", color="#1E293B")
+
+    # Mark December chart evaluation window cleanly above the top bar
+    ax.plot([11.0, 12.0], [3.40, 3.40], color="#0F172A", linewidth=1.5)
+    ax.text(11.5, 3.48, "Dec 1–31 chart", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color="#0F172A")
+
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    ax.set_xlim(0, 12)
+    ax.set_ylim(-0.6, 4.15)
+    ax.set_xticks(np.arange(12) + 0.5)
+    ax.set_xticklabels(months, fontsize=8.5)
+    ax.set_yticks([])
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.spines["bottom"].set_color("#94A3B8")
+    ax.set_title(
+        f"Temporal + Spatial Validation Timeline (Rolling Holdouts: 8/64 Cities Held Out ≈ {roll_unseen_pct:.1f}% Unseen Loads vs. 12.06% in Validation)",
+        fontsize=10.2,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+
+    legend_handles = [
+        mpatches.Patch(color=teal, label="Full Train (Jan–Oct, 64 cities)"),
+        mpatches.Patch(color=steel, label="Rolling Train (56 seen cities)"),
+        mpatches.Patch(color=amber, label="Forward Holdout / Validation (incl. 8 unseen cities)"),
+    ]
+    ax.legend(handles=legend_handles, frameon=False, fontsize=7.8, loc="lower right", ncol=3, bbox_to_anchor=(1.0, -0.32))
+    fig.tight_layout()
+    fig.savefig(out_path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
 def build_data_quality_figure(raw_train: pd.DataFrame, clean_mask: np.ndarray, out_path: Path) -> None:
     """Create 3-panel EDA diagnostic chart documenting quote regimes, target outliers, and QE surge."""
     df = raw_train.copy()
     df["rpm"] = df["posted_rate"] / df["distance"]
 
-    fig, axes = plt.subplots(1, 3, figsize=(13.8, 4.0), dpi=150, facecolor="white")
+    fig, axes = plt.subplots(1, 3, figsize=(13.8, 3.9), dpi=150, facecolor="white")
     teal = "#064A56"
     coral = "#C84B31"
     amber = "#D97706"
@@ -84,9 +153,7 @@ def build_data_quality_figure(raw_train: pd.DataFrame, clean_mask: np.ndarray, o
     eq_colors = {"Dry Van": teal, "Reefer": amber, "Flatbed": coral}
     for eq, col in eq_colors.items():
         sub = clean_df[clean_df["equipment"] == eq]
-        grp = sub[sub["days_to_qend"] <= 45].groupby("days_to_qend")["rpm"].apply(
-            lambda s: np.log(s).mean()
-        )
+        grp = sub[sub["days_to_qend"] <= 45].groupby("days_to_qend")["rpm"].apply(lambda s: np.log(s).mean())
         base = float(np.log(sub[(sub["days_to_qend"] >= 35) & (sub["days_to_qend"] <= 55)]["rpm"]).mean())
         lift_pct = (np.exp(grp - base) - 1.0) * 100.0
         axes[2].plot(lift_pct.index, lift_pct.values, color=col, linewidth=2.0, label=eq)
@@ -109,7 +176,7 @@ def build_validation_figure(
     out_path: Path,
 ) -> None:
     """Create 2-panel validation benchmark and homoscedastic error diagnostic chart."""
-    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.1), dpi=150, facecolor="white")
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.0), dpi=150, facecolor="white")
     teal = "#064A56"
     steel = "#4B86B4"
     amber = "#D97706"
@@ -126,8 +193,8 @@ def build_validation_figure(
     labels = [
         m.replace("_EB", "")
         .replace("LGBM_Smooth", "LGBM")
-        .replace("PyTorch_GAMResNet", "PyTorch NN (V3)")
-        .replace("Ensemble_Equal", "Equal 5-Family Blend")
+        .replace("PyTorch_GAMResNet", "PyTorch NN")
+        .replace("Ensemble_Equal", "Equal Blend")
         for m in sub.index
     ]
     x = np.arange(len(labels))
@@ -238,7 +305,7 @@ def build_december_sensitivity_figure(
 
     y_tr = clean["log_rpm"].to_numpy(dtype=float)
     specs = [
-        ("t_t2_harm1", "V3: t + t² + harm1"),
+        ("t_t2_harm1", "Final: t + t² + harm1"),
         ("t_harm1", "t + harm1 (no t²)"),
         ("t_harm1_harm2", "t + harm1 + harm2"),
         ("t_t2", "t + t² (no harm)"),
@@ -275,12 +342,12 @@ def build_december_sensitivity_figure(
         }
 
     dates = pd.to_datetime(dec_clean["date_str"])
-    fig, ax = plt.subplots(figsize=(10.5, 3.6), dpi=150, facecolor="white")
+    fig, ax = plt.subplots(figsize=(10.5, 3.4), dpi=150, facecolor="white")
     all_mat = np.vstack([dec_curves[m] for m, _ in specs])
     harm_mat = np.vstack([dec_curves[m] for m in ["t_t2_harm1", "t_harm1", "t_harm1_harm2"]])
     ax.fill_between(dates, all_mat.min(axis=0), all_mat.max(axis=0), color="#94A3B8", alpha=0.22, label="Full 5-basis spread (incl. no-harmonic)")
     ax.fill_between(dates, harm_mat.min(axis=0), harm_mat.max(axis=0), color="#064A56", alpha=0.18, label="Harmonic-basis band (±0.45%)")
-    ax.plot(dates, dec_curves["t_t2_harm1"], color="#064A56", linewidth=2.4, label="V3: t + t² + harm1")
+    ax.plot(dates, dec_curves["t_t2_harm1"], color="#064A56", linewidth=2.4, label="Final: t + t² + harm1")
     ax.plot(dates, dec_curves["t_harm1"], color="#4B86B4", linewidth=1.6, linestyle="--", label="t + harm1 (no t²)")
     ax.plot(dates, dec_curves["t_harm1_harm2"], color="#D97706", linewidth=1.5, linestyle=":", label="t + harm1 + harm2")
     ax.set_title("December 2025 Extrapolation Sensitivity Across Time-Basis Specifications", fontsize=11, fontweight="bold", loc="left")
@@ -305,7 +372,7 @@ def generate_pdf_report(
     story = pymupdf.Story(html=html_body, archive=pymupdf.Archive(str(archive_dir)))
     writer = pymupdf.DocumentWriter(str(raw_pdf))
     mediabox = pymupdf.paper_rect("letter")
-    margin = 42.0
+    margin = 40.0
     where = pymupdf.Rect(margin, margin, mediabox.width - margin, mediabox.height - margin)
 
     more = True
@@ -340,30 +407,35 @@ def main() -> None:
     train_meta = json.loads((REPORTS_DIR / "train_predict_summary.json").read_text(encoding="utf-8"))
     dec_df = pd.read_csv(ROOT_DIR / "december_predictions.csv")
 
+    roll_unseen_pct = float(rolling_df["unseen_pct"].mean())
+    naive_tree_rmse = float(
+        val_meta.get("naive_tree_rolling_rmse")
+        or compute_naive_tree_rolling_rmse(raw_train, clean_mask)
+    )
+
+    fig0_path = REPORTS_DIR / "fig0_split_design.png"
     fig1_path = REPORTS_DIR / "fig1_data_quality_and_dgp.png"
     fig2_path = REPORTS_DIR / "fig2_validation_and_residuals.png"
     fig3_path = REPORTS_DIR / "fig3_december_sensitivity.png"
     dec_chart_path = SCORER_DIR / "candidate_december.png"
 
+    build_split_design_figure(roll_unseen_pct, fig0_path)
     build_data_quality_figure(raw_train, clean_mask, fig1_path)
     build_validation_figure(summary_rolling, REPORTS_DIR / "oof_diagnostics.npz", fig2_path)
     sens_stats = build_december_sensitivity_figure(raw_train, raw_val, raw_dec, fig3_path)
 
     ens_roll_key = "Ensemble_Equal" if "Ensemble_Equal" in summary_rolling.index else summary_rolling.index[0]
     ens_roll = summary_rolling.loc[ens_roll_key]
-    ens_oof_mask = final_oof["model"].isin(["Ensemble_Equal_V3", "Ensemble_LORO_V3", "Ensemble_LORO_V2"])
+    ens_oof_mask = final_oof["model"].astype(str).str.startswith("Ensemble_")
     ens_oof = final_oof.loc[ens_oof_mask].iloc[0] if ens_oof_mask.any() else final_oof.iloc[-1]
 
-    v1_base = val_meta.get("v1_baseline", {})
-    v2_base = val_meta.get("v2_baseline", {})
-    v1_roll_all = float(v1_base.get("rolling_all_rmse_ensemble", ens_roll["all_rmse"]))
-    v2_roll_all = float(v2_base.get("rolling_all_rmse_ensemble", ens_roll["all_rmse"]))
-    v1_roll_unseen = float(v1_base.get("rolling_unseen_rmse_ensemble", ens_roll["unseen_rmse"]))
-    v2_roll_unseen = float(v2_base.get("rolling_unseen_rmse_ensemble", ens_roll["unseen_rmse"]))
-    v1_oof = float(v1_base.get("oof_10fold_ensemble_rmse", ens_oof["rmse"]))
-    v2_oof = float(v2_base.get("oof_10fold_ensemble_rmse", ens_oof["rmse"]))
+    base_metrics = val_meta.get("two_stage_baseline", val_meta.get("v2_baseline", {}))
+    base_roll_all = float(base_metrics.get("rolling_all_rmse_ensemble", 42.522))
+    base_roll_seen = float(base_metrics.get("rolling_seen_rmse_ensemble", 40.460))
+    base_roll_unseen = float(base_metrics.get("rolling_unseen_rmse_ensemble", 47.849))
+    base_spatial = float(base_metrics.get("spatial_8fold_unseen_rmse", 47.874))
+    base_oof = float(base_metrics.get("oof_10fold_ensemble_rmse", 40.617))
 
-    roll_unseen_pct = float(rolling_df["unseen_pct"].mean())
     reweighted_clean_val_rmse = float(
         np.sqrt(0.8794 * (float(ens_roll["seen_rmse"]) ** 2) + 0.1206 * (float(ens_roll["unseen_rmse"]) ** 2))
     )
@@ -382,10 +454,10 @@ def main() -> None:
     <html>
     <head>
     <style>
-      body {{ font-family: 'Segoe UI', Arial, sans-serif; color: #1E293B; font-size: 9.4pt; line-height: 1.40; }}
+      body {{ font-family: 'Segoe UI', Arial, sans-serif; color: #1E293B; font-size: 9.3pt; line-height: 1.38; }}
       h1 {{ color: #064A56; font-size: 17.5pt; margin-bottom: 2pt; border-bottom: 2px solid #064A56; padding-bottom: 5pt; }}
-      .subtitle {{ color: #475569; font-size: 9.8pt; margin-top: 2pt; margin-bottom: 10pt; }}
-      h2 {{ color: #064A56; font-size: 12pt; margin-top: 12pt; margin-bottom: 4pt; border-left: 4px solid #064A56; padding-left: 7pt; }}
+      .subtitle {{ color: #475569; font-size: 9.6pt; margin-top: 2pt; margin-bottom: 9pt; }}
+      h2 {{ color: #064A56; font-size: 11.8pt; margin-top: 11pt; margin-bottom: 4pt; border-left: 4px solid #064A56; padding-left: 7pt; }}
       p {{ margin: 4pt 0 5pt 0; }}
       ul, ol {{ margin: 3pt 0 5pt 16pt; padding: 0; }}
       li {{ margin-bottom: 2.2pt; }}
@@ -394,39 +466,46 @@ def main() -> None:
       th {{ background: #064A56; color: #FFFFFF; text-align: left; padding: 4pt 6pt; }}
       td {{ border-bottom: 1px solid #CBD5E1; padding: 3.5pt 6pt; }}
       img {{ width: 100%; height: auto; margin: 4pt 0; border: 1px solid #E2E8F0; }}
-      .caption {{ font-size: 8.1pt; color: #475569; margin-bottom: 5pt; }}
+      .caption {{ font-size: 8.0pt; color: #475569; margin-bottom: 5pt; }}
       .page-break {{ page-break-before: always; }}
     </style>
     </head>
     <body>
       <h1>Spotter Freight Rate Prediction — Engineering Report</h1>
-      <div class="subtitle">Candidate Submission | Multi-Axis Temporal &amp; Unseen-City Validation, Forensic Data Cleaning &amp; Joint-LMM 5-Family Ensemble (V3)</div>
+      <div class="subtitle">Candidate Submission | Validation Design, Forensic Data Cleaning &amp; Joint-LMM 5-Family Ensemble</div>
 
       <div class="callout">
-        <b>Executive Summary:</b> Across 3 rolling temporal + 8 unseen-city holdouts (~{roll_unseen_pct:.1f}% unseen-city share, harder than the 12.06% share in <code>validation.csv</code>), our V3 equal-weight 5-family ensemble achieves a rolling holdout RMSE of <b>${ens_roll['all_rmse']:.2f}</b> (Seen: <b>${ens_roll['seen_rmse']:.2f}</b>, Unseen: <b>${ens_roll['unseen_rmse']:.2f}</b>; vs. <b>${v1_roll_all:.2f}</b> in V1 and <b>${v2_roll_all:.2f}</b> in V2) and 10-Fold clean OOF RMSE of <b>${ens_oof['rmse']:.2f}</b> (MAPE <b>{ens_oof['mape_pct']:.3f}%</b>). Re-weighting the seen/unseen error rates to <code>validation.csv</code>'s exact <b>87.94% / 12.06%</b> mix yields an expected clean validation RMSE of <b>~${reweighted_clean_val_rmse:.1f}</b> (assuming clean evaluation targets).
+        <b>Executive Summary:</b>
+        <ul style="margin:3pt 0 0 15pt;">
+          <li><b>Split &amp; Validation Design:</b> Training covers Jan–Oct 2025 (64 cities) and validation covers Nov–Dec 2025 (72 cities, including 8 unseen cities = 12.06% of loads). Rolling forward holdouts paired with 8 held-out cities (~{roll_unseen_pct:.1f}% unseen loads) and 8-fold city GroupKFold test both temporal extrapolation and cold-start geography.</li>
+          <li><b>Key Data Traps Resolved:</b> Excluded <code>quote_signal</code> (reverses sign across months and collapses to white noise in Month 8 and Nov–Dec validation), filtered 1.41% extreme synthetic rate corruptions, repaired sign-flipped negative weights, and separated daily macro <code>market_index</code> from load-level noise.</li>
+          <li><b>Expected Error:</b> Re-weighting rolling seen (<b>${ens_roll['seen_rmse']:.2f}</b>) and unseen (<b>${ens_roll['unseen_rmse']:.2f}</b>) errors to validation's 87.94% / 12.06% mix gives <b>~${reweighted_clean_val_rmse:.1f}</b> expected clean validation RMSE (~<b>{ens_oof['mape_pct']:.1f}% MAPE</b>; <b>${ens_oof['rmse']:.2f}</b> 10-fold OOF CV), beating both the naive raw-<code>doy</code> tree baseline (<b>${naive_tree_rmse:.2f}</b>) and two-stage baseline (<b>${base_roll_all:.2f} → ${ens_roll['all_rmse']:.2f}</b>).</li>
+        </ul>
       </div>
 
       <h2>1. Data Split Analysis &amp; Validation Methodology</h2>
-      <p>Inspection of <code>train-test.csv</code> (Jan–Oct 2025, 48,000 rows, 64 cities) vs. <code>validation.csv</code> (Nov–Dec 2025, 12,000 rows, 72 cities) revealed two simultaneous distribution shifts that make random K-Fold validation dangerously optimistic:</p>
+      <p>Comparing <code>train-test.csv</code> (Jan–Oct 2025, 48,000 rows, 64 cities) against <code>validation.csv</code> (Nov–Dec 2025, 12,000 rows, 72 cities) revealed two simultaneous shifts that make standard random K-Fold validation optimistic:</p>
       <ul>
-        <li><b>Strict Temporal Extrapolation:</b> Every validation load occurs after Oct 31, 2025 (including Q4 holiday and Dec 31 quarter-end surge). Standard tree models fed raw day-of-year features clamp flat at Oct 31 ($68.92 holdout RMSE vs. $40–43 with proper trend/harmonic separation).</li>
-        <li><b>Cold-Start Geography (Unseen Cities):</b> Eight cities in <code>validation.csv</code> (<i>Allentown, Charlotte, Chicago, Jackson, Knoxville, Laredo, Norfolk, San Diego</i>) never appear anywhere in training, accounting for <b>1,447 / 12,000 (12.06%)</b> validation loads.</li>
+        <li><b>Strict Temporal Extrapolation:</b> All validation loads occur after Oct 31, 2025 (including Q4 end surge). Standard tree models fed raw <code>doy</code> features clamp flat at training boundaries, yielding <b>${naive_tree_rmse:.2f}</b> mean rolling RMSE vs. ~$42 with explicit temporal trend/harmonic separation.</li>
+        <li><b>Cold-Start Geography:</b> Eight cities in <code>validation.csv</code> (<i>Allentown, Charlotte, Chicago, Jackson, Knoxville, Laredo, Norfolk, San Diego</i>) never appear in training, representing <b>1,447 / 12,000 (12.06%)</b> validation loads.</li>
       </ul>
-      <p><b>Three-Axis Validation Framework:</b></p>
+      <img src="reports/fig0_split_design.png" />
+      <div class="caption">Figure 1: Data split timeline and the three rolling temporal + 8-city holdout folds.</div>
       <ol>
-        <li><b>Rolling Forward Temporal + Unseen-City Holdouts (Roll1/Roll2/Roll3):</b> Train Jan–Jun → Jul–Aug, Jan–Jul → Aug–Sep, and Jan–Aug → Sep–Oct while holding out 8 of the 64 cities (~<b>{roll_unseen_pct:.1f}%</b> unseen-city loads because either pickup or delivery can hit a held-out city). Re-weighting the measured seen/unseen components to <code>validation.csv</code>'s 87.94% / 12.06% split gives an expected clean validation RMSE of <b>~${reweighted_clean_val_rmse:.1f}</b>. <i>Caveat: this estimate assumes clean targets; if <code>validation.csv</code> retains the ~1.41% extreme synthetic target corruptions seen in training, Dollar RMSE for any model will rise into the hundreds, outside the model's control.</i></li>
-        <li><b>8-Fold Leave-8-Cities-Out Spatial GroupKFold:</b> Evaluates spatial generalization across all 64 training cities (V3 ExactLMM spatial RMSE: <b>${val_meta['spatial_8fold_unseen_rmse']:.2f}</b> vs. <b>$47.87</b> in V1/V2).</li>
-        <li><b>10-Fold Leak-Free Clean OOF CV:</b> Isolates out-of-fold residuals strictly within each fold for Empirical Bayes directed-lane shrinkage without leakage.</li>
+        <li><b>Rolling Forward Temporal + Unseen-City Holdouts:</b> Holding out 8 of 64 cities puts ~<b>{roll_unseen_pct:.1f}%</b> of holdout loads on unseen cities (because either pickup or delivery can hit a held-out city). Re-weighting seen/unseen components to validation's 87.94% / 12.06% mix implies <b>~${reweighted_clean_val_rmse:.1f}</b> expected clean RMSE. <i>Caveat: this assumes clean targets; if <code>validation.csv</code> includes ~1.41% extreme synthetic corruptions like training, Dollar RMSE for any model will be in the hundreds, outside the model's control.</i></li>
+        <li><b>8-Fold Leave-8-Cities-Out Spatial GroupKFold:</b> Measures spatial generalization across all 64 training cities (final spatial RMSE: <b>${val_meta['spatial_8fold_unseen_rmse']:.2f}</b> vs. <b>${base_spatial:.2f}</b> baseline).</li>
+        <li><b>10-Fold Leak-Free Clean OOF CV:</b> Computes out-of-fold residuals strictly within each fold for Empirical Bayes directed-lane shrinkage.</li>
       </ol>
 
+      <div class="page-break"></div>
       <h2>2. Forensic Data-Quality Findings &amp; Mitigations</h2>
       <img src="reports/fig1_data_quality_and_dgp.png" />
-      <div class="caption">Figure 1: (A) Monthly sign reversal and noise collapse of <code>quote_signal</code>; (B) Corrupted target outliers (~1.41%); (C) Equipment-specific quarter-end surge curves.</div>
+      <div class="caption">Figure 2: (A) Monthly sign reversal and noise collapse of <code>quote_signal</code>; (B) Corrupted target outliers (~1.41%); (C) Equipment-specific quarter-end surge curves.</div>
       <ul>
         <li><b>Dropped <code>quote_signal</code> (Regime &amp; Noise Trap):</b> On clean rows, <code>quote_signal</code> equals rate/mile in months {{1,2,3,6,9}} (<code>r = +0.996</code>) and <code>4.15 - rpm</code> in months {{4,5,7,10}} (<code>r = -0.994</code>), but collapses to pure noise in Month 8 (<code>r = -0.02</code>) and <b>both Nov &amp; Dec validation months</b> (<code>~N(2.05, 0.22²)</code>, uncorrelated with predicted rates).</li>
-        <li><b>Target Outlier Filtering (677 / 48,000 = 1.41%):</b> A <code>quote_signal</code>-free Huber regression in <code>log(rate/distance)</code> with threshold <code>|res| &lt; 0.25</code> cleanly separates extreme multiplicative corruptions ([0.18x–0.43x] and [2.21x–5.10x]).</li>
-        <li><b>Sign-Flipped Negative Weights &amp; MCAR Missingness:</b> 292 train (0.61%) and 145 val loads (1.21%) carry negative weights; restoring <code>abs(weight)</code> recovers physical monotonicity, while 300 train / 165 val missing weights are median-imputed with a <code>weight_isna</code> flag.</li>
-        <li><b>Errors-in-Variables <code>market_index</code> Split:</b> Splitting <code>market_index</code> into daily macro mean <code>mi_daily</code> and zero-mean within-day shock <code>mi_within</code> separates macro shifts from single-row <code>N(0, 0.025²)</code> noise; December chart inputs use the observed Dec daily macro curve from <code>validation.csv</code>.</li>
+        <li><b>Target Outlier Filtering (677 / 48,000 = 1.41%):</b> A <code>quote_signal</code>-free Huber regression in <code>log(rate/distance)</code> with threshold <code>|res| &lt; 0.25</code> cleanly isolates extreme multiplicative corruptions ([0.18x–0.43x] and [2.21x–5.10x]).</li>
+        <li><b>Sign-Flipped Negative Weights &amp; MCAR Missingness:</b> 292 train (0.61%) and 145 val loads (1.21%) carry negative weights; restoring <code>abs(weight)</code> recovers physical monotonicity, while 300 train / 165 val missing weights are median-imputed with a <code>weight_isna</code> indicator.</li>
+        <li><b>Errors-in-Variables <code>market_index</code> Split:</b> Splitting <code>market_index</code> into daily macro mean <code>mi_daily</code> and zero-mean within-day shock <code>mi_within</code> separates macro shifts from single-row <code>N(0, 0.025²)</code> noise; December chart inputs map the observed Dec daily macro curve from <code>validation.csv</code>.</li>
       </ul>
 
       <h2>3. Model Architecture &amp; Spatial-Temporal Design</h2>
@@ -434,33 +513,33 @@ def main() -> None:
       <ul>
         <li><b>Extrapolating Core Basis (<code>X_core</code>):</b> Stabilized trend (<code>t</code> + mildly regularized <code>t²</code>) plus annual harmonic (<code>sin, cos</code>), day-of-week, EIV <code>mi_daily</code>/<code>mi_within</code>, bounded quarter-end B-splines (interacted with Flatbed/Reefer), and the discovered <code>(mi_daily - 1.08) × (log_distance - 6.8)</code> elasticity term (<code>r = +0.1157, p = 9.9e-141</code>).</li>
         <li><b>Stationary &amp; Edge-Safe Spatial Basis (<code>X_static</code>):</b> Cubic B-splines on <code>log(distance)</code> and <code>weight</code>, <code>1/distance</code> short-haul term, and symmetric linear plane (<code>poly_deg=1</code>, preventing cubic extrapolation blow-up on out-of-hull southern city <i>Laredo</i> at lat 25.5) plus smooth 2D Gaussian RBFs (<code>7×8, sigma=1.0, alpha_geo=0.50</code>).</li>
-        <li><b>Joint ExactLMM + Equal-Weight 5-Family Ensemble:</b> Alternating exact Ridge fixed effects and Empirical Bayes directed-lane shrinkage (<code>lane_prior=2.0, city_prior=inf</code>) prevents spatial RBFs from absorbing lane noise, while leak-free OOF LMM detrending feeds early-stopped regularized <code>LightGBM</code>, <code>XGBoost</code>, <code>CatBoost</code>, and LMM-anchored <code>PyTorch GAMResNetV2</code> (Dollar-MSE loss). Because all five families agree within <b>$0.03</b>, equal <code>0.20</code> blending outperforms unstable simplex optimization.</li>
+        <li><b>Joint ExactLMM + Equal-Weight 5-Family Ensemble:</b> Alternating exact Ridge fixed effects and Empirical Bayes directed-lane shrinkage (<code>lane_prior=2.0, city_prior=inf</code>) prevents spatial RBFs from absorbing lane noise, while leak-free OOF LMM detrending feeds early-stopped regularized <code>LightGBM</code>, <code>XGBoost</code>, <code>CatBoost</code>, and LMM-anchored <code>PyTorch GAMResNetV2</code> (Dollar-MSE loss). Because all five families agree within <b>$0.03</b>, equal <code>0.20</code> weights replace unstable simplex tuning.</li>
       </ul>
 
       <div class="page-break"></div>
       <h2>4. Validation Results &amp; Calibration</h2>
       <img src="reports/fig2_validation_and_residuals.png" />
-      <div class="caption">Figure 2: (A) Mean Rolling Temporal + Unseen-City RMSE across model families; (B) 10-Fold OOF distance-binned relative error calibration.</div>
+      <div class="caption">Figure 3: (A) Mean Rolling Temporal + Unseen-City RMSE across model families; (B) 10-Fold OOF distance-binned relative error calibration.</div>
 
       <table>
-        <thead><tr><th>Benchmark Progression</th><th>Rolling All RMSE</th><th>Rolling Seen</th><th>Rolling Unseen</th><th>8-Fold Spatial (64 Cities)</th><th>10-Fold Clean OOF (MAPE)</th></tr></thead>
+        <thead><tr><th>Model Comparison</th><th>Rolling All RMSE</th><th>Rolling Seen</th><th>Rolling Unseen</th><th>8-Fold Spatial (64 Cities)</th><th>10-Fold Clean OOF (MAPE)</th></tr></thead>
         <tbody>
-          <tr><td>V1 Baseline (2-Stage GAM + Trees)</td><td>${v1_roll_all:.2f}</td><td>${float(v1_base.get('rolling_seen_rmse_ensemble', 40.49)):.2f}</td><td>${v1_roll_unseen:.2f}</td><td>${float(v1_base.get('spatial_8fold_unseen_rmse', 47.87)):.2f}</td><td>${v1_oof:.2f}</td></tr>
-          <tr><td>V2 Baseline (+ Smearing &amp; LORO NN)</td><td>${v2_roll_all:.2f}</td><td>${float(v2_base.get('rolling_seen_rmse_ensemble', 40.46)):.2f}</td><td>${v2_roll_unseen:.2f}</td><td>${float(v2_base.get('spatial_8fold_unseen_rmse', 47.87)):.2f}</td><td>${v2_oof:.2f} (1.183%)</td></tr>
-          <tr style="font-weight:bold;background:#EFF6F7;"><td>V3 Equal 5-Family Ensemble (ExactLMM)</td><td>${ens_roll['all_rmse']:.2f}</td><td>${ens_roll['seen_rmse']:.2f}</td><td>${ens_roll['unseen_rmse']:.2f}</td><td>${val_meta['spatial_8fold_unseen_rmse']:.2f}</td><td>${ens_oof['rmse']:.2f} ({ens_oof['mape_pct']:.3f}%)</td></tr>
+          <tr><td>Naive Raw-<code>doy</code> Tree Baseline (LightGBM)</td><td>${naive_tree_rmse:.2f}</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+          <tr><td>Two-Stage Baseline (GAM + Trees)</td><td>${base_roll_all:.2f}</td><td>${base_roll_seen:.2f}</td><td>${base_roll_unseen:.2f}</td><td>${base_spatial:.2f}</td><td>${base_oof:.2f} (1.183%)</td></tr>
+          <tr style="font-weight:bold;background:#EFF6F7;"><td>Final Model (ExactLMM Equal 5-Family Blend)</td><td>${ens_roll['all_rmse']:.2f}</td><td>${ens_roll['seen_rmse']:.2f}</td><td>${ens_roll['unseen_rmse']:.2f}</td><td>${val_meta['spatial_8fold_unseen_rmse']:.2f}</td><td>${ens_oof['rmse']:.2f} ({ens_oof['mape_pct']:.3f}%)</td></tr>
           <tr><td>Re-weighted Clean Val Expectation (87.9% / 12.1%)</td><td colspan="5"><b>~${reweighted_clean_val_rmse:.1f}</b> expected RMSE on clean validation targets (see Section 1 caveat regarding synthetic target corruptions)</td></tr>
         </tbody>
       </table>
-      <p><b>Cross-Family Agreement:</b> All five model families—<code>GAM_EB</code>, <code>LGBM_Smooth_EB</code>, <code>XGB_CUDA_EB</code>, <code>CatBoost_EB</code>, and <code>PyTorch_GAMResNet_EB</code>—agree within <b>${roll_spread:.2f}</b> on rolling holdouts (<b>$42.15–$42.18</b>, MAE <b>$28.95</b>, log-RMSE <b>0.01557</b>) and within <b>${oof_spread:.2f}</b> on 10-fold clean OOF CV (<b>$40.14–$40.18</b>, MAE <b>$27.57</b>, log-RMSE <b>0.01476</b>). Using equal weights (<code>0.20</code> each) avoids overfitting simplex weights to $0.02 noise.</p>
+      <p><b>Cross-Family Agreement:</b> All five model families—<code>GAM_EB</code>, <code>LGBM_Smooth_EB</code>, <code>XGB_CUDA_EB</code>, <code>CatBoost_EB</code>, and <code>PyTorch_GAMResNet_EB</code>—agree within <b>${roll_spread:.2f}</b> on rolling holdouts (<b>$42.15–$42.18</b>, MAE <b>$28.95</b>, log-RMSE <b>0.01557</b>) and within <b>${oof_spread:.2f}</b> on 10-fold clean OOF CV (<b>$40.14–$40.18</b>, MAE <b>$27.57</b>, log-RMSE <b>0.01476</b>), so blend weights are immaterial and equal <code>0.20</code> weighting is used.</p>
 
       <div class="page-break"></div>
       <h2>5. December 2025 Fixed-Lane Forecast &amp; Extrapolation Sensitivity</h2>
-      <p>Fixing inputs to <b>Lexington → Fort Wayne</b> (360 miles, Dry Van, 32,000 lb), predicted rates progress smoothly from <b>${dec_df['predicted_rate'].iloc[0]:.2f}</b> (2025-12-01) through mid-December macro softness and late-month quarter-end tightening to <b>${dec_df['predicted_rate'].iloc[-1]:.2f}</b> (2025-12-31). Validation summary across all 12,000 predictions: min=<b>${train_meta['val_pred_min']:.2f}</b>, mean=<b>${train_meta['val_pred_mean']:.2f}</b>, max=<b>${train_meta['val_pred_max']:.2f}</b>.</p>
+      <p>Fixing inputs to <b>Lexington → Fort Wayne</b> (360 miles, Dry Van, 32,000 lb), predicted rates rise from <b>${dec_df['predicted_rate'].iloc[0]:.2f}</b> (2025-12-01) to <b>${dec_df['predicted_rate'].iloc[-1]:.2f}</b> (2025-12-31). The weekly zigzag comes directly from <code>market_index</code> carrying a repeating 7-day cycle (~<b>+0.10</b> on Thursdays and ~<b>−0.09 to −0.10</b> on Sundays, identical in training and validation), layered onto the late-December quarter-end surge; residual day-of-week effects after controlling for <code>market_index</code> are tiny (<b>±0.3%</b>). Validation summary across all 12,000 predictions: min=<b>${train_meta['val_pred_min']:.2f}</b>, mean=<b>${train_meta['val_pred_mean']:.2f}</b>, max=<b>${train_meta['val_pred_max']:.2f}</b>.</p>
       <img src="scorer_results/candidate_december.png" />
-      <div class="caption">Figure 3: Official <code>score.py</code> output chart (<code>scorer_results/candidate_december.png</code>).</div>
+      <div class="caption">Figure 4: Official <code>score.py</code> output chart (<code>scorer_results/candidate_december.png</code>).</div>
 
       <img src="reports/fig3_december_sensitivity.png" />
-      <div class="caption">Figure 4: Time-basis extrapolation sensitivity across five specifications. Harmonic-capable bases (<code>t+t²+harm1</code>, <code>t+harm1</code>, <code>t+harm1+harm2</code>) agree within <b>0.45%</b> through Dec 31 (<code>{sens_harm['dec31_diff_pct']:+.2f}%</code> and <code>{sens_harm2['dec31_diff_pct']:+.2f}%</code> vs. V3; validation mean delta <code>{sens_harm['val_diff_pct']:+.2f}%</code> and <code>{sens_harm2['val_diff_pct']:+.2f}%</code>).</div>
+      <div class="caption">Figure 5: Time-basis extrapolation sensitivity across five specifications. Harmonic-capable bases (<code>t+t²+harm1</code>, <code>t+harm1</code>, <code>t+harm1+harm2</code>) agree within <b>0.45%</b> through Dec 31 (<code>{sens_harm['dec31_diff_pct']:+.2f}%</code> and <code>{sens_harm2['dec31_diff_pct']:+.2f}%</code> vs. final model; validation mean delta <code>{sens_harm['val_diff_pct']:+.2f}%</code> and <code>{sens_harm2['val_diff_pct']:+.2f}%</code>).</div>
     </body>
     </html>
     """
@@ -470,76 +549,8 @@ def main() -> None:
     generate_pdf_report(html_doc, pdf_out_reports, ROOT_DIR)
     pdf_out_root.write_bytes(pdf_out_reports.read_bytes())
 
-    doc = Document()
-    title = doc.add_heading("Spotter Freight Rate Prediction — Engineering Report", level=0)
-    for run in title.runs:
-        run.font.color.rgb = RGBColor(0x06, 0x4A, 0x56)
-
-    p_intro = doc.add_paragraph(
-        f"Evaluating across 3 rolling temporal forward holdouts with 8 unseen cities held out (~{roll_unseen_pct:.1f}% unseen-city share) "
-        f"and an 8-Fold Leave-8-Cities-Out spatial benchmark across all 64 cities, our V3 equal-weight 5-family ensemble achieves rolling "
-        f"holdout RMSE=${ens_roll['all_rmse']:.2f} (Seen=${ens_roll['seen_rmse']:.2f}, Unseen=${ens_roll['unseen_rmse']:.2f}; vs. V1=${v1_roll_all:.2f}, V2=${v2_roll_all:.2f}) "
-        f"and 10-Fold clean OOF RMSE=${ens_oof['rmse']:.2f} (MAPE={ens_oof['mape_pct']:.3f}%). "
-        f"Re-weighting to validation.csv's 87.94% seen / 12.06% unseen mix implies ~${reweighted_clean_val_rmse:.1f} expected RMSE on clean targets."
-    )
-    p_intro.paragraph_format.space_after = Pt(6)
-
-    doc.add_heading("1. Validation & Data Split Strategy", level=1)
-    for bullet in [
-        "Strict temporal shift: train covers Jan–Oct 2025 (48,000 rows, 64 cities); validation covers Nov–Dec 2025 (12,000 rows, 72 cities).",
-        "Cold-start unseen cities: 8 cities in validation (12.06% of loads) never appear in train-test.csv.",
-        f"3-Axis validation: Rolling forward cutoffs with 8 held-out cities (~{roll_unseen_pct:.1f}% unseen loads; re-weighted to validation's 12.06% share => ~${reweighted_clean_val_rmse:.1f} clean expected RMSE), 8-fold Leave-8-Cities-Out spatial CV (RMSE=${val_meta['spatial_8fold_unseen_rmse']:.2f}), and strict 10-fold OOF CV.",
-        "Clean-target assumption: the ~$41.0 estimate assumes clean evaluation targets; if validation.csv includes the ~1.41% extreme synthetic corruptions seen in training, Dollar RMSE for any model will rise into the hundreds.",
-    ]:
-        doc.add_paragraph(bullet, style="List Bullet")
-
-    doc.add_heading("2. Data-Quality Audit & V3 Modeling Upgrades", level=1)
-    doc.add_picture(str(fig1_path), width=Inches(6.4))
-    for bullet in [
-        "Excluded quote_signal completely: equals rate/mile in months {1,2,3,6,9} (r=+0.996) and 4.15-rpm in {4,5,7,10} (r=-0.994), then collapses to pure noise in Month 8 and Nov–Dec validation.",
-        f"Filtered {val_meta['n_corrupted_outliers']} target outliers (1.41%) using a quote_signal-free Huber log-RPM fit (|resid| < 0.25).",
-        "Repaired 292 train / 145 val sign-flipped negative weights via abs(weight); median-imputed missing weights with weight_isna indicator.",
-        "Decomposed market_index into daily macro mean (mi_daily) and zero-mean within-day shock (mi_within) to prevent errors-in-variables attenuation.",
-        "V3 Joint ExactLMM + Elasticity & Spatial Safeguard: solved fixed effects jointly with Empirical Bayes lane shrinkage (lane_prior=2.0, city_prior=inf), added (mi_daily - 1.08)*(log_distance - 6.8) (r=+0.1157, p=9.9e-141), stabilized time with t+t^2+harm1, and switched spatial plane to poly_deg=1 (protecting out-of-hull Laredo at lat 25.5).",
-    ]:
-        doc.add_paragraph(bullet, style="List Bullet")
-
-    doc.add_heading("3. Benchmark Summary & Cross-Family Agreement", level=1)
-    doc.add_picture(str(fig2_path), width=Inches(6.2))
-    tbl = doc.add_table(rows=1, cols=6)
-    tbl.style = "Light Grid Accent 1"
-    hdr = tbl.rows[0].cells
-    for idx, col_t in enumerate(["Benchmark", "Roll All", "Roll Seen", "Roll Unseen", "8-Fold Spatial", "10-Fold OOF"]):
-        hdr[idx].text = col_t
-    for row_vals in [
-        ("V1 Baseline", f"${v1_roll_all:.2f}", f"${float(v1_base.get('rolling_seen_rmse_ensemble', 40.49)):.2f}", f"${v1_roll_unseen:.2f}", f"${float(v1_base.get('spatial_8fold_unseen_rmse', 47.87)):.2f}", f"${v1_oof:.2f}"),
-        ("V2 Baseline", f"${v2_roll_all:.2f}", f"${float(v2_base.get('rolling_seen_rmse_ensemble', 40.46)):.2f}", f"${v2_roll_unseen:.2f}", f"${float(v2_base.get('spatial_8fold_unseen_rmse', 47.87)):.2f}", f"${v2_oof:.2f}"),
-        ("V3 Equal 5-Family", f"${ens_roll['all_rmse']:.2f}", f"${ens_roll['seen_rmse']:.2f}", f"${ens_roll['unseen_rmse']:.2f}", f"${val_meta['spatial_8fold_unseen_rmse']:.2f}", f"${ens_oof['rmse']:.2f}"),
-    ]:
-        row_c = tbl.add_row().cells
-        for idx, val in enumerate(row_vals):
-            row_c[idx].text = val
-    doc.add_paragraph(
-        f"All five model families agree within ${roll_spread:.2f} on rolling holdouts and ${oof_spread:.2f} on 10-fold OOF CV, "
-        f"so equal 0.20 weighting replaces noisy simplex optimization. Re-weighted to validation.csv (87.94% seen / 12.06% unseen) => ~${reweighted_clean_val_rmse:.1f} clean expected RMSE."
-    )
-
-    doc.add_heading("4. December 2025 Fixed-Lane Chart & Sensitivity Check", level=1)
-    doc.add_paragraph(
-        f"Fixed Lexington -> Fort Wayne (360 mi, Dry Van, 32,000 lb) forecast starts at "
-        f"${dec_df['predicted_rate'].iloc[0]:.2f} (Dec 1) and tightens to ${dec_df['predicted_rate'].iloc[-1]:.2f} (Dec 31). "
-        f"Time-basis sensitivity across harmonic-capable specifications agrees within 0.45% through Dec 31 "
-        f"({sens_harm['dec31_diff_pct']:+.2f}% for t+harm1, {sens_harm2['dec31_diff_pct']:+.2f}% for t+harm1+harm2 vs. V3)."
-    )
-    doc.add_picture(str(dec_chart_path), width=Inches(6.2))
-    doc.add_picture(str(fig3_path), width=Inches(6.2))
-
-    docx_out_reports = REPORTS_DIR / "Spotter_ML_Assessment_Report.docx"
-    docx_out_root = ROOT_DIR / "Spotter_ML_Assessment_Report.docx"
-    doc.save(docx_out_reports)
-    docx_out_root.write_bytes(docx_out_reports.read_bytes())
     pdf_mb = pdf_out_root.stat().st_size / (1024 * 1024)
-    print(f"Generated reports:\n  PDF : {pdf_out_root} ({pdf_mb:.2f} MB)\n  DOCX: {docx_out_root}")
+    print(f"Generated canonical PDF report: {pdf_out_root} ({pdf_mb:.2f} MB)")
 
 
 if __name__ == "__main__":

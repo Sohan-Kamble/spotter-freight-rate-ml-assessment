@@ -16,6 +16,7 @@ import json
 import time
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
@@ -42,27 +43,71 @@ from src.models import (
 ROOT_DIR = Path(__file__).resolve().parent.parent
 REPORTS_DIR = ROOT_DIR / "reports"
 
-# Recorded V1 & V2 baseline benchmarks prior to V3 upgrades
-# (V3: Joint ExactLMM + ld*mi elasticity + stabilized t+t^2+harm1 + poly_deg=1 + early-stopped GBDTs)
-V1_BASELINE_METRICS = {
-    "rolling_all_rmse_ensemble": 42.601,
-    "rolling_seen_rmse_ensemble": 40.491,
-    "rolling_unseen_rmse_ensemble": 48.042,
-    "rolling_best_single_rmse": 42.560,
-    "rolling_best_single_unseen": 47.948,
-    "spatial_8fold_unseen_rmse": 47.874,
-    "oof_10fold_ensemble_rmse": 40.620,
-}
-
-V2_BASELINE_METRICS = {
+# Recorded two-stage baseline prior to Joint ExactLMM, log_distance*market_index, and stabilized time upgrades
+TWO_STAGE_BASELINE_METRICS = {
     "rolling_all_rmse_ensemble": 42.522,
     "rolling_seen_rmse_ensemble": 40.460,
     "rolling_unseen_rmse_ensemble": 47.849,
-    "rolling_best_single_rmse": 42.521,
-    "rolling_best_single_unseen": 47.827,
     "spatial_8fold_unseen_rmse": 47.874,
     "oof_10fold_ensemble_rmse": 40.617,
 }
+
+
+def compute_naive_tree_rolling_rmse(
+    raw_cal: pd.DataFrame,
+    eval_clean_mask: np.ndarray,
+    seed: int = 42,
+) -> float:
+    """Measure naive raw-doy LightGBM rolling RMSE to quantify temporal tree clamping."""
+    rng = np.random.default_rng(seed)
+    all_cities = sorted(raw_cal["pickup"].unique())
+    unseen_cities = set(rng.choice(all_cities, size=8, replace=False))
+    cleaner = CovariateCleaner.fit(raw_cal)
+    cov = cleaner.transform(raw_cal, split_daily_from_self=True)
+    cols = [
+        "pickup_lat",
+        "pickup_lon",
+        "delivery_lat",
+        "delivery_lon",
+        "distance",
+        "weight_clean",
+        "mi_daily",
+        "doy",
+        "dow",
+        "days_to_qend",
+    ]
+
+    def _feat(d: pd.DataFrame) -> pd.DataFrame:
+        X = d[cols].copy()
+        X["is_fb"] = (d["equipment"] == "Flatbed").astype(float)
+        X["is_rf"] = (d["equipment"] == "Reefer").astype(float)
+        return X
+
+    rmses = []
+    for train_months, val_months in [
+        ([1, 2, 3, 4, 5, 6], [7, 8]),
+        ([1, 2, 3, 4, 5, 6, 7], [8, 9]),
+        ([1, 2, 3, 4, 5, 6, 7, 8], [9, 10]),
+    ]:
+        tr_sub = cov[
+            cov["month"].isin(train_months)
+            & eval_clean_mask
+            & ~cov["pickup"].isin(unseen_cities)
+            & ~cov["delivery"].isin(unseen_cities)
+        ]
+        va_sub = cov[cov["month"].isin(val_months) & eval_clean_mask]
+        model = lgb.LGBMRegressor(
+            n_estimators=400,
+            learning_rate=0.05,
+            num_leaves=31,
+            random_state=seed,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        model.fit(_feat(tr_sub), tr_sub["posted_rate"].to_numpy(dtype=float))
+        preds = model.predict(_feat(va_sub))
+        rmses.append(float(np.sqrt(np.mean((preds - va_sub["posted_rate"].to_numpy(dtype=float)) ** 2))))
+    return float(np.mean(rmses))
 
 
 def run_rolling_temporal_spatial_cv(
@@ -275,17 +320,19 @@ def main() -> None:
         .mean()
         .sort_values("all_rmse")
     )
-    print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS (V3) ===")
+    print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS ===")
     print(summary_rolling.round(3).to_string())
 
     eq_row = summary_rolling.loc["Ensemble_Equal"]
     reweighted_clean_val_rmse = float(
         np.sqrt(0.8794 * (eq_row["seen_rmse"] ** 2) + 0.1206 * (eq_row["unseen_rmse"] ** 2))
     )
+    naive_tree_rmse = compute_naive_tree_rolling_rmse(raw, eval_clean_mask)
     print(
         f"\nRe-weighted expected clean validation RMSE (87.94% Seen @ ${eq_row['seen_rmse']:.2f} "
         f"+ 12.06% Unseen @ ${eq_row['unseen_rmse']:.2f}): ${reweighted_clean_val_rmse:.2f}"
     )
+    print(f"Naive raw-doy LightGBM rolling RMSE (temporal clamping baseline): ${naive_tree_rmse:.2f}")
 
     print("\nRoll-Validated Optimal Simplex Weights (min_weight=0.02):")
     for k, w in roll_opt_weights.items():
@@ -293,7 +340,11 @@ def main() -> None:
 
     clean_df = raw_cov[eval_clean_mask].copy().reset_index(drop=True)
     spatial_rmse = run_spatial_group_kfold(clean_df)
-    print(f"\n=== 8-FOLD LEAVE-8-CITIES-OUT SPATIAL RMSE (ALL 64 CITIES) ===\n  V3 ExactLMM Spatial Potential: ${spatial_rmse:.3f} (V1/V2: ${V2_BASELINE_METRICS['spatial_8fold_unseen_rmse']:.3f})")
+    print(
+        f"\n=== 8-FOLD LEAVE-8-CITIES-OUT SPATIAL RMSE (ALL 64 CITIES) ===\n"
+        f"  Final ExactLMM Spatial Potential: ${spatial_rmse:.3f} "
+        f"(Two-Stage Baseline: ${TWO_STAGE_BASELINE_METRICS['spatial_8fold_unseen_rmse']:.3f})"
+    )
 
     rolling_df.to_csv(REPORTS_DIR / "rolling_validation_metrics.csv", index=False)
     summary_rolling.to_csv(REPORTS_DIR / "rolling_validation_summary.csv")
@@ -304,10 +355,10 @@ def main() -> None:
         "n_corrupted_outliers": n_outliers,
         "rolling_unseen_pct_mean": float(rolling_df["unseen_pct"].mean()),
         "reweighted_clean_val_rmse": reweighted_clean_val_rmse,
+        "naive_tree_rolling_rmse": naive_tree_rmse,
         "spatial_8fold_unseen_rmse": spatial_rmse,
         "roll_opt_weights": roll_opt_weights,
-        "v1_baseline": V1_BASELINE_METRICS,
-        "v2_baseline": V2_BASELINE_METRICS,
+        "two_stage_baseline": TWO_STAGE_BASELINE_METRICS,
         "elapsed_sec": round(time.time() - t0, 1),
     }
     (REPORTS_DIR / "validation_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")

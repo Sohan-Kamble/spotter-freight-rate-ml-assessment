@@ -19,12 +19,12 @@ MLAssessment/
 │   ├── models.py                   # Empirical Bayes encoder + 5 model families (GAM, LGBM, XGB CUDA, CatBoost, PyTorch GAMResNet)
 │   ├── validate.py                 # Rolling temporal + unseen-city holdouts, 8-fold City GroupKFold, 10-fold OOF CV
 │   ├── train_predict.py            # 10-fold bagged ensemble training, equal-weight blending, scoring outputs
-│   └── generate_report.py          # Generates diagnostic visuals, sensitivity checks, PDF & DOCX reports
+│   └── generate_report.py          # Generates diagnostic visuals, sensitivity checks, and PDF report
 ├── validation_predictions.csv      # Generated final 12,000-row validation predictions
 ├── december_predictions.csv        # Generated 31-day December fixed-lane predictions
 ├── scorer_results/
 │   └── candidate_december.png      # Scorer-generated December chart
-└── reports/                        # Generated PDF/DOCX assessment reports & figures
+└── reports/                        # Generated PDF assessment report & figures
 ```
 
 ## Setup
@@ -67,7 +67,7 @@ This creates `validation_predictions.csv`, `december_predictions.csv`, and print
 python score.py --predictions validation_predictions.csv --december-predictions december_predictions.csv
 ```
 
-4. **Generate Assessment Report (PDF & DOCX)**:
+4. **Generate Assessment Report (PDF)**:
 
 ```bash
 python -m src.generate_report
@@ -82,6 +82,6 @@ python -m src.generate_report
   - **Negative Weights & MCAR Missingness**: Repairs sign-flipped negative weights via `abs(weight)` and imputes missing weight (`weight_isna` flag) and missing `market_index`.
   - **Errors-in-Variables `market_index` Split**: Separates daily macro regime shifts (`mi_daily`) from within-day noisy load shocks (`mi_within = mi_filled - mi_daily`).
 - **Joint Exact Linear Mixed Model (`ExactLMM`) + Equal-Weight 5-Family Ensemble**:
-  - Jointly alternates exact Ridge fixed effects with Empirical Bayes directed-lane shrinkage (`lane_prior=2.0`, `city_prior=inf`), preventing spatial RBFs from absorbing random lane effects and reducing 10-fold OOF RMSE from `$40.62` (V2) to **`$40.14`**.
+  - Jointly alternates exact Ridge fixed effects with Empirical Bayes directed-lane shrinkage (`lane_prior=2.0`, `city_prior=inf`), preventing spatial RBFs from absorbing random lane effects and reducing 10-fold OOF RMSE from `$40.62` (two-stage baseline) to **`$40.15`**.
   - Captures the `(mi_daily - 1.08) * (log_distance - 6.8)` elasticity (`r = +0.1157, p = 9.9e-141`), stabilized `t + t^2 + harm1` temporal extrapolation (with December sensitivity verification), and edge-safe `poly_deg=1` + `7x8` Gaussian RBFs (`alpha_geo=0.50`, protecting out-of-hull *Laredo* at lat `25.5` and cutting 8-fold 64-city unseen RMSE from `$47.87` to **`$47.53`**).
   - Leak-free K-fold OOF LMM detrending feeds early-stopped regularized GBDTs (`LightGBM`, `XGBoost`, `CatBoost`) and LMM-anchored `PyTorch GAMResNetV2` fine-tuned on Dollar MSE. All five families agree within `$0.03` (`$42.15–$42.18` rolling, `$40.14–$40.18` OOF), so equal `0.20` weighting achieves **`$42.16`** rolling RMSE (`$40.01` seen / `$47.67` unseen) without simplex weight noise.
