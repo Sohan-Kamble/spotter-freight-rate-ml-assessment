@@ -2,36 +2,36 @@
   "profile": "standard",
   "n_clean_train": 47323,
   "n_validation": 12000,
-  "val_pred_min": 196.52468969092678,
-  "val_pred_mean": 2415.592360266873,
-  "val_pred_max": 7160.8839035069595,
-  "dec_pred_min": 841.6778562617038,
-  "dec_pred_mean": 863.518926920393,
-  "dec_pred_max": 888.2360189278932,
+  "val_pred_min": 197.7781713301501,
+  "val_pred_mean": 2419.303656932046,
+  "val_pred_max": 7183.887159739765,
+  "dec_pred_min": 845.5695866895708,
+  "dec_pred_mean": 867.5111291053287,
+  "dec_pred_max": 892.40318255254,
   "final_blend_weights": {
-    "GAM_EB": 0.08000000000000072,
-    "LGBM_Smooth_EB": 0.049999999999999954,
-    "XGB_CUDA_EB": 0.06499999999999996,
-    "CatBoost_EB": 0.16200933495581102,
-    "PyTorch_GAMResNet_EB": 0.6429906650441884
+    "GAM_EB": 0.21000000000000002,
+    "LGBM_Smooth_EB": 0.0600000000000003,
+    "XGB_CUDA_EB": 0.060000000000000345,
+    "CatBoost_EB": 0.5099999999999993,
+    "PyTorch_GAMResNet_EB": 0.16
   },
   "roll_opt_weights": {
-    "GAM_EB": 0.05000000000000101,
-    "LGBM_Smooth_EB": 0.04999999999999993,
-    "XGB_CUDA_EB": 0.04999999999999993,
-    "CatBoost_EB": 0.16715619279401572,
-    "PyTorch_GAMResNet_EB": 0.6828438072059834
+    "GAM_EB": 0.01999999999999999,
+    "LGBM_Smooth_EB": 0.020000000000000604,
+    "XGB_CUDA_EB": 0.020000000000000687,
+    "CatBoost_EB": 0.9199999999999986,
+    "PyTorch_GAMResNet_EB": 0.02000000000000004
   },
   "pure_oof_weights": {
-    "GAM_EB": 0.8573439771068122,
-    "LGBM_Smooth_EB": 3.139153433723285e-13,
-    "XGB_CUDA_EB": 2.715230384281453e-13,
-    "CatBoost_EB": 3.851350661998598e-13,
-    "PyTorch_GAMResNet_EB": 0.14265602289221718
+    "GAM_EB": 1.0,
+    "LGBM_Smooth_EB": 0.0,
+    "XGB_CUDA_EB": 0.0,
+    "CatBoost_EB": 0.0,
+    "PyTorch_GAMResNet_EB": 0.0
   },
-  "oof_ensemble_rmse": 40.617392369857974,
-  "oof_ensemble_mae": 27.825029990206584,
-  "oof_ensemble_log_rmse": 0.014899283258634325,
-  "oof_ensemble_mape_pct": 1.1831687119534302,
-  "elapsed_sec": 336.0
+  "oof_ensemble_rmse": 40.144702505987595,
+  "oof_ensemble_mae": 27.571058913236012,
+  "oof_ensemble_log_rmse": 0.014758170268529453,
+  "oof_ensemble_mape_pct": 1.1726028197997567,
+  "elapsed_sec": 206.2
 }

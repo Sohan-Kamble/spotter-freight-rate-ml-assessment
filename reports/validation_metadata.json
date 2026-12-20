@@ -3,13 +3,13 @@
   "n_total_train": 48000,
   "n_clean_train": 47323,
   "n_corrupted_outliers": 677,
-  "spatial_8fold_unseen_rmse": 47.880324002409345,
+  "spatial_8fold_unseen_rmse": 47.52504486171822,
   "roll_opt_weights": {
-    "GAM_EB": 0.05000000000000101,
-    "LGBM_Smooth_EB": 0.04999999999999993,
-    "XGB_CUDA_EB": 0.04999999999999993,
-    "CatBoost_EB": 0.16715619279401572,
-    "PyTorch_GAMResNet_EB": 0.6828438072059834
+    "GAM_EB": 0.01999999999999999,
+    "LGBM_Smooth_EB": 0.020000000000000604,
+    "XGB_CUDA_EB": 0.020000000000000687,
+    "CatBoost_EB": 0.9199999999999986,
+    "PyTorch_GAMResNet_EB": 0.02000000000000004
   },
   "v1_baseline": {
     "rolling_all_rmse_ensemble": 42.601,
@@ -20,5 +20,14 @@
     "spatial_8fold_unseen_rmse": 47.874,
     "oof_10fold_ensemble_rmse": 40.62
   },
-  "elapsed_sec": 269.2
+  "v2_baseline": {
+    "rolling_all_rmse_ensemble": 42.522,
+    "rolling_seen_rmse_ensemble": 40.46,
+    "rolling_unseen_rmse_ensemble": 47.849,
+    "rolling_best_single_rmse": 42.521,
+    "rolling_best_single_unseen": 47.827,
+    "spatial_8fold_unseen_rmse": 47.874,
+    "oof_10fold_ensemble_rmse": 40.617
+  },
+  "elapsed_sec": 2676.8
 }

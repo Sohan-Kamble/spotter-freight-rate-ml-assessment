@@ -30,11 +30,13 @@ def _run_xgb_worker(in_path: str, out_path: str) -> None:
     device = "cpu"
     if use_gpu:
         try:
-            probe = xgb.XGBRegressor(
-                n_estimators=2, max_depth=2, tree_method="hist", device="cuda"
-            )
-            probe.fit(X[: min(64, len(X))], y[: min(64, len(y))])
-            device = "cuda"
+            import torch
+            if torch.cuda.is_available():
+                probe = xgb.XGBRegressor(
+                    n_estimators=2, max_depth=2, tree_method="hist", device="cuda"
+                )
+                probe.fit(X[: min(64, len(X))], y[: min(64, len(y))])
+                device = "cuda"
         except Exception:
             device = "cpu"
 
@@ -42,29 +44,37 @@ def _run_xgb_worker(in_path: str, out_path: str) -> None:
     oof = np.zeros(len(y), dtype=float)
     preds = [np.zeros(len(Xt), dtype=float) for Xt in X_tests]
 
-    n_estimators = 550 if high_vram else 320
-    lr = 0.015 if high_vram else 0.02
+    n_estimators = 600 if high_vram else 400
+    lr = 0.012 if high_vram else 0.015
 
     t0 = time.time()
+    rng = np.random.default_rng(seed)
     for s in range(n_seeds):
         for f in range(n_folds):
-            tr_idx = folds != f
-            va_idx = folds == f
+            tr_idx = np.where(folds != f)[0]
+            va_idx = np.where(folds == f)[0]
+            perm = rng.permutation(len(tr_idx))
+            n_es = max(1, int(0.15 * len(tr_idx)))
+            es_idx = tr_idx[perm[:n_es]]
+            fit_idx = tr_idx[perm[n_es:]]
+
             model = xgb.XGBRegressor(
                 n_estimators=n_estimators,
                 learning_rate=lr,
                 max_depth=3,
-                min_child_weight=450,
+                min_child_weight=500,
                 subsample=0.8,
                 colsample_bytree=0.8,
                 reg_alpha=2.0,
-                reg_lambda=25.0,
+                reg_lambda=50.0,
+                early_stopping_rounds=25,
+                eval_metric="rmse",
                 tree_method="hist",
                 device=device,
                 n_jobs=-1,
                 random_state=seed + 100 * s + f,
             )
-            model.fit(X[tr_idx], y[tr_idx])
+            model.fit(X[fit_idx], y[fit_idx], eval_set=[(X[es_idx], y[es_idx])], verbose=False)
             if device == "cuda":
                 model.set_params(device="cpu")
             oof[va_idx] += model.predict(X[va_idx]) / n_seeds
@@ -117,6 +127,7 @@ def _run_nn_worker(in_path: str, out_path: str) -> None:
         seed = int(d["seed"][0]) if "seed" in d.files else 42
         n_seeds = int(d["n_seeds"][0]) if "n_seeds" in d.files else 3
         init_alpha = float(d["init_alpha"][0]) if "init_alpha" in d.files else 1.0
+        w_init_folds = d["w_init_folds"].copy() if "w_init_folds" in d.files else None
 
         test_keys = sorted(
             [k for k in d.files if k.startswith("X_gam_test_")],
@@ -137,20 +148,20 @@ def _run_nn_worker(in_path: str, out_path: str) -> None:
         def __init__(self, d_gam: int, d_mlp: int, wide: bool = False) -> None:
             super().__init__()
             self.gam_lin = nn.Linear(d_gam, 1)
-            h1, h2 = (256, 128) if wide else (128, 64)
+            h1, h2 = (128, 64) if wide else (64, 32)
             layers: list[nn.Module] = [
                 nn.Linear(d_mlp, h1),
                 nn.LayerNorm(h1),
                 nn.SiLU(),
-                nn.Dropout(0.25),
+                nn.Dropout(0.35),
                 nn.Linear(h1, h2),
                 nn.LayerNorm(h2),
                 nn.SiLU(),
-                nn.Dropout(0.20),
+                nn.Dropout(0.25),
             ]
             if wide:
-                layers.extend([nn.Linear(h2, 64), nn.LayerNorm(64), nn.SiLU(), nn.Dropout(0.15)])
-                layers.append(nn.Linear(64, 1))
+                layers.extend([nn.Linear(h2, 32), nn.LayerNorm(32), nn.SiLU(), nn.Dropout(0.20)])
+                layers.append(nn.Linear(32, 1))
             else:
                 layers.append(nn.Linear(h2, 1))
             self.mlp = nn.Sequential(*layers)
@@ -169,21 +180,22 @@ def _run_nn_worker(in_path: str, out_path: str) -> None:
     y_rate_tr_t = torch.from_numpy(y_rate_tr_np)
 
     batch_size = 512
-    epochs = 28 if high_vram else 24
+    epochs = 20 if high_vram else 16
 
     for s in range(n_seeds):
-        # Alternate narrow (128->64) and wider residual head on high-VRAM CUDA hosts for neural diversity
         use_wide = high_vram and (s % 2 == 1)
         for f in range(n_folds):
             tr_mask = folds != f
             va_mask = folds == f
 
-            # Strict fold-only Ridge warm start for gam_lin (zero fold leakage)
-            Xg_fold = X_gam_tr_np[tr_mask].astype(np.float64)
-            yg_fold = y_tr_np[tr_mask].astype(np.float64)
-            XtX = Xg_fold.T @ Xg_fold + init_alpha * np.eye(Xg_fold.shape[1])
-            w_init = np.linalg.solve(XtX, Xg_fold.T @ yg_fold)
-            del Xg_fold, yg_fold, XtX
+            if w_init_folds is not None:
+                w_init = w_init_folds[f]
+            else:
+                Xg_fold = X_gam_tr_np[tr_mask].astype(np.float64)
+                yg_fold = y_tr_np[tr_mask].astype(np.float64)
+                XtX = Xg_fold.T @ Xg_fold + init_alpha * np.eye(Xg_fold.shape[1])
+                w_init = np.linalg.solve(XtX, Xg_fold.T @ yg_fold)
+                del Xg_fold, yg_fold, XtX
 
             torch.manual_seed(seed + 100 * s + f)
             model = GAMResNetV2(X_gam_tr_np.shape[1], X_mlp_tr_np.shape[1], wide=use_wide).to(
@@ -197,8 +209,8 @@ def _run_nn_worker(in_path: str, out_path: str) -> None:
 
             opt = torch.optim.AdamW(
                 [
-                    {"params": model.gam_lin.parameters(), "lr": 5e-4, "weight_decay": 2e-3},
-                    {"params": model.mlp.parameters(), "lr": 1e-3, "weight_decay": 2e-2},
+                    {"params": model.gam_lin.parameters(), "lr": 2e-4, "weight_decay": 1e-2},
+                    {"params": model.mlp.parameters(), "lr": 5e-4, "weight_decay": 5e-2},
                 ]
             )
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
@@ -220,7 +232,7 @@ def _run_nn_worker(in_path: str, out_path: str) -> None:
                     opt.zero_grad(set_to_none=True)
                     p_det = model(xg_tr_f[idx], xm_tr_f[idx])
                     p_rate = torch.exp(torch.clamp(b_tr_f[idx] + p_det, -2.0, 4.0)) * d_tr_f[idx]
-                    loss = torch.mean(((p_rate - yr_tr_f[idx]) / 1000.0) ** 2) + 0.1 * torch.mean(
+                    loss = torch.mean(((p_rate - yr_tr_f[idx]) / 1000.0) ** 2) + 0.2 * torch.mean(
                         (p_det - y_tr_f[idx]) ** 2
                     )
                     loss.backward()

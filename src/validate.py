@@ -27,19 +27,22 @@ from src.cleaning import (
 )
 from src.features import SemiParametricBasis
 from src.models import (
+    DEFAULT_LANE_PRIOR,
     DEFAULT_RIDGE_ALPHA,
     ROLL_PRIOR_WEIGHTS,
     blend_predictions_in_dollars,
     evaluate_predictions,
     fit_predict_all_families,
     optimize_simplex_weights,
+    solve_exact_lmm,
 )
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 REPORTS_DIR = ROOT_DIR / "reports"
 
-# Recorded V1 baseline benchmarks prior to V2 upgrades (smearing, lc=100, alpha=0.75, 3-seed NN, LORO weights)
+# Recorded V1 & V2 baseline benchmarks prior to V3 upgrades
+# (V3: Joint ExactLMM + ld*mi elasticity + stabilized t+t^2+harm1 + poly_deg=1 + early-stopped GBDTs)
 V1_BASELINE_METRICS = {
     "rolling_all_rmse_ensemble": 42.601,
     "rolling_seen_rmse_ensemble": 40.491,
@@ -48,6 +51,16 @@ V1_BASELINE_METRICS = {
     "rolling_best_single_unseen": 47.948,
     "spatial_8fold_unseen_rmse": 47.874,
     "oof_10fold_ensemble_rmse": 40.620,
+}
+
+V2_BASELINE_METRICS = {
+    "rolling_all_rmse_ensemble": 42.522,
+    "rolling_seen_rmse_ensemble": 40.460,
+    "rolling_unseen_rmse_ensemble": 47.849,
+    "rolling_best_single_rmse": 42.521,
+    "rolling_best_single_unseen": 47.827,
+    "spatial_8fold_unseen_rmse": 47.874,
+    "oof_10fold_ensemble_rmse": 40.617,
 }
 
 
@@ -115,11 +128,11 @@ def run_rolling_temporal_spatial_cv(
     family_names = split_cache[0]["family_names"]
     equal_w = {k: 1.0 / len(family_names) for k in family_names}
 
-    # Global Rolling-validated blend weights (min_weight=0.05 preserves multi-family diversity)
+    # Global Rolling-validated blend weights (min_weight=0.02 preserves multi-family diversity)
     all_rates = np.vstack([c["rate_mat"] for c in split_cache])
     all_y = np.concatenate([c["y_va"] for c in split_cache])
     roll_opt_weights = optimize_simplex_weights(
-        all_rates, all_y, family_names, min_weight=0.05, reg_l2_uniform=0.0
+        all_rates, all_y, family_names, min_weight=0.02, reg_l2_uniform=0.0
     )
 
     records = []
@@ -127,7 +140,7 @@ def run_rolling_temporal_spatial_cv(
         other_rates = np.vstack([s["rate_mat"] for j, s in enumerate(split_cache) if j != idx])
         other_y = np.concatenate([s["y_va"] for j, s in enumerate(split_cache) if j != idx])
         loro_w = optimize_simplex_weights(
-            other_rates, other_y, family_names, min_weight=0.05, reg_l2_uniform=0.0
+            other_rates, other_y, family_names, min_weight=0.02, reg_l2_uniform=0.0
         )
 
         d_va = c["d_va"]
@@ -171,7 +184,7 @@ def run_rolling_temporal_spatial_cv(
 
 
 def run_spatial_group_kfold(clean_df: pd.DataFrame, seed: int = 42) -> float:
-    """Evaluate 8-Fold Leave-8-Cities-Out RMSE across all 64 training cities (with Duan smearing)."""
+    """Evaluate 8-Fold Leave-8-Cities-Out RMSE across all 64 training cities (ExactLMM + smearing)."""
     cities = sorted(clean_df["pickup"].unique())
     rng = np.random.default_rng(seed)
     shuffled = rng.permutation(cities)
@@ -188,13 +201,22 @@ def run_spatial_group_kfold(clean_df: pd.DataFrame, seed: int = 42) -> float:
         basis = SemiParametricBasis.fit(tr_f)
         Xc_tr, Xs_tr = basis.transform(tr_f)
         Xc_va, Xs_va = basis.transform(va_f)
+        X_tr = np.hstack([np.ones((len(tr_f), 1)) * 20.0, Xc_tr, Xs_tr])
+        X_va = np.hstack([np.ones((len(va_f), 1)) * 20.0, Xc_va, Xs_va])
+        y_tr = tr_f["log_rpm"].to_numpy(dtype=float)
 
-        reg = Ridge(alpha=DEFAULT_RIDGE_ALPHA).fit(
-            np.hstack([Xc_tr, Xs_tr]), tr_f["log_rpm"].to_numpy(dtype=float)
+        beta, u_tr, _ = solve_exact_lmm(
+            X_tr,
+            y_tr,
+            tr_f,
+            ridge_alpha=DEFAULT_RIDGE_ALPHA,
+            lane_prior=DEFAULT_LANE_PRIOR,
+            unpenalized_first_col=True,
+            n_iters=15,
         )
-        r_tr = tr_f["log_rpm"].to_numpy(dtype=float) - reg.predict(np.hstack([Xc_tr, Xs_tr]))
+        r_tr = y_tr - (X_tr @ beta + u_tr)
         smear = float(np.mean(np.exp(np.clip(r_tr, -0.5, 0.5))))
-        pred_log = reg.predict(np.hstack([Xc_va, Xs_va]))
+        pred_log = X_va @ beta
         preds_all.append(np.exp(pred_log) * smear * va_f["distance"].to_numpy(dtype=float))
         trues_all.append(va_f["posted_rate"].to_numpy(dtype=float))
 
@@ -235,16 +257,16 @@ def main() -> None:
         .mean()
         .sort_values("all_rmse")
     )
-    print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS (V2) ===")
+    print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS (V3) ===")
     print(summary_rolling.round(3).to_string())
 
-    print("\nRoll-Validated Optimal Simplex Weights (min_weight=0.05):")
+    print("\nRoll-Validated Optimal Simplex Weights (min_weight=0.02):")
     for k, w in roll_opt_weights.items():
         print(f"  {k:22s}: {w:.4f}")
 
     clean_df = raw_cov[eval_clean_mask].copy().reset_index(drop=True)
     spatial_rmse = run_spatial_group_kfold(clean_df)
-    print(f"\n=== 8-FOLD LEAVE-8-CITIES-OUT SPATIAL RMSE (ALL 64 CITIES) ===\n  V2 GAM Spatial Potential: ${spatial_rmse:.3f} (V1: ${V1_BASELINE_METRICS['spatial_8fold_unseen_rmse']:.3f})")
+    print(f"\n=== 8-FOLD LEAVE-8-CITIES-OUT SPATIAL RMSE (ALL 64 CITIES) ===\n  V3 ExactLMM Spatial Potential: ${spatial_rmse:.3f} (V1/V2: ${V2_BASELINE_METRICS['spatial_8fold_unseen_rmse']:.3f})")
 
     rolling_df.to_csv(REPORTS_DIR / "rolling_validation_metrics.csv", index=False)
     summary_rolling.to_csv(REPORTS_DIR / "rolling_validation_summary.csv")
@@ -256,6 +278,7 @@ def main() -> None:
         "spatial_8fold_unseen_rmse": spatial_rmse,
         "roll_opt_weights": roll_opt_weights,
         "v1_baseline": V1_BASELINE_METRICS,
+        "v2_baseline": V2_BASELINE_METRICS,
         "elapsed_sec": round(time.time() - t0, 1),
     }
     (REPORTS_DIR / "validation_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")

@@ -55,7 +55,7 @@ def main() -> None:
     clean_mask = compute_huber_clean_mask(train_cov, threshold=0.25)
     clean_train = train_cov[clean_mask].copy().reset_index(drop=True)
     print(
-        f"Training V2 ensemble (profile={args.profile}) on {len(clean_train):,} clean loads "
+        f"Training V3 ensemble (profile={args.profile}) on {len(clean_train):,} clean loads "
         f"(filtered {int((~clean_mask).sum())} corrupted rate outliers)."
     )
 
@@ -80,15 +80,15 @@ def main() -> None:
     d_tr = clean_train["distance"].to_numpy(dtype=float)
     family_names = list(oof_logs.keys())
 
-    # Shrink slightly toward Roll-prior so blend retains multi-family stability
+    # Shrink evenly toward Roll-prior so blend preserves 5-family diversity across equal-tier models
     blend_weights = {
-        k: 0.7 * float(roll_weights.get(k, ROLL_PRIOR_WEIGHTS[k])) + 0.3 * ROLL_PRIOR_WEIGHTS[k]
+        k: 0.5 * float(roll_weights.get(k, ROLL_PRIOR_WEIGHTS[k])) + 0.5 * ROLL_PRIOR_WEIGHTS[k]
         for k in family_names
     }
     w_sum = sum(blend_weights.values())
     blend_weights = {k: v / w_sum for k, v in blend_weights.items()}
 
-    print("\n=== 10-FOLD CLEAN OOF PERFORMANCE (V2 WITH SMEARING & 3-SEED NN) ===")
+    print("\n=== 10-FOLD CLEAN OOF PERFORMANCE (V3 EXACT-LMM + LD*MI + STABILIZED TIME) ===")
     oof_rows = []
     for name in family_names:
         m = evaluate_predictions(y_tr, np.exp(oof_logs[name]) * d_tr)
@@ -101,10 +101,10 @@ def main() -> None:
     oof_blend = blend_predictions_in_dollars(oof_logs, blend_weights, d_tr)
     m_blend = evaluate_predictions(y_tr, oof_blend)
     print(
-        f"  {'Ensemble_LORO_V2':22s} | RMSE=${m_blend['rmse']:.3f} | MAE=${m_blend['mae']:.3f} "
+        f"  {'Ensemble_LORO_V3':22s} | RMSE=${m_blend['rmse']:.3f} | MAE=${m_blend['mae']:.3f} "
         f"| logRMSE={m_blend['log_rmse']:.5f} | MAPE={m_blend['mape_pct']:.3f}%"
     )
-    oof_rows.append({"model": "Ensemble_LORO_V2", "weight": 1.0, **m_blend})
+    oof_rows.append({"model": "Ensemble_LORO_V3", "weight": 1.0, **m_blend})
     pd.DataFrame(oof_rows).to_csv(REPORTS_DIR / "final_oof_metrics.csv", index=False)
 
     print("\nRoll-Validated Final Blend Weights:")
@@ -163,7 +163,7 @@ def main() -> None:
     (REPORTS_DIR / "train_predict_summary.json").write_text(
         json.dumps(summary_meta, indent=2), encoding="utf-8"
     )
-    print(f"\nWrote V2 validation_predictions.csv and december_predictions.csv in {time.time() - t0:.1f}s")
+    print(f"\nWrote V3 validation_predictions.csv and december_predictions.csv in {time.time() - t0:.1f}s")
 
 
 if __name__ == "__main__":
