@@ -2,9 +2,10 @@
 
 Evaluates:
 1. Rolling Temporal + Unseen-City Holdouts (Roll1/Roll2/Roll3):
-   - Simulates strict forward temporal split AND 8 held-out unseen cities (~12% loads).
-   - Evaluates Leave-One-Roll-Out (LORO) out-of-sample blend weight calibration.
-2. 8-Fold Leave-8-Cities-Out Spatial GroupKFold across all 64 cities (with Duan smearing).
+   - Simulates strict forward temporal split AND 8 held-out unseen cities (~26.2% unseen loads,
+     exceeding the 12.06% unseen-city share in validation.csv so seen/unseen components can be
+     re-weighted cleanly to validation's 87.94% / 12.06% mix).
+2. 8-Fold Leave-8-Cities-Out Spatial GroupKFold across all 64 cities (ExactLMM + Duan smearing).
 3. Cross-validated OOF evaluation & Huber outlier filter verification.
 """
 
@@ -69,6 +70,7 @@ def run_rolling_temporal_spatial_cv(
     eval_clean_mask: np.ndarray,
     profile: str = "standard",
     use_gpu: bool = True,
+    include_nn: bool = True,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     """Run 3 rolling forward holdouts paired with 8 unseen cities and LORO blend validation."""
@@ -103,7 +105,13 @@ def run_rolling_temporal_spatial_cv(
         ).to_numpy()
 
         _, eval_logs, _ = fit_predict_all_families(
-            tr_clean, [va_clean], n_folds=5, profile=profile, use_gpu=use_gpu, seed=seed
+            tr_clean,
+            [va_clean],
+            n_folds=5,
+            profile=profile,
+            use_gpu=use_gpu,
+            include_nn=include_nn,
+            seed=seed,
         )
 
         y_va = va_clean["posted_rate"].to_numpy(dtype=float)
@@ -231,6 +239,12 @@ def main() -> None:
         default="standard",
         help="Compute profile: 'standard' (local GPU+CPU) or '40gb_gpu' (8-seed CUDA + GPU CatBoost).",
     )
+    parser.add_argument("--no-gpu", action="store_true", help="Force CPU execution across all learners.")
+    parser.add_argument(
+        "--skip-nn",
+        action="store_true",
+        help="Skip PyTorch GAMResNetV2 for fast CPU-only validation (<2 min).",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -248,7 +262,11 @@ def main() -> None:
     )
 
     rolling_df, roll_opt_weights = run_rolling_temporal_spatial_cv(
-        raw, eval_clean_mask, profile=args.profile
+        raw,
+        eval_clean_mask,
+        profile=args.profile,
+        use_gpu=not args.no_gpu,
+        include_nn=not args.skip_nn,
     )
     summary_rolling = (
         rolling_df.groupby("model")[
@@ -259,6 +277,15 @@ def main() -> None:
     )
     print("\n=== MEAN PERFORMANCE ACROSS 3 ROLLING TEMPORAL + UNSEEN-CITY SPLITS (V3) ===")
     print(summary_rolling.round(3).to_string())
+
+    eq_row = summary_rolling.loc["Ensemble_Equal"]
+    reweighted_clean_val_rmse = float(
+        np.sqrt(0.8794 * (eq_row["seen_rmse"] ** 2) + 0.1206 * (eq_row["unseen_rmse"] ** 2))
+    )
+    print(
+        f"\nRe-weighted expected clean validation RMSE (87.94% Seen @ ${eq_row['seen_rmse']:.2f} "
+        f"+ 12.06% Unseen @ ${eq_row['unseen_rmse']:.2f}): ${reweighted_clean_val_rmse:.2f}"
+    )
 
     print("\nRoll-Validated Optimal Simplex Weights (min_weight=0.02):")
     for k, w in roll_opt_weights.items():
@@ -275,6 +302,8 @@ def main() -> None:
         "n_total_train": len(raw),
         "n_clean_train": n_clean,
         "n_corrupted_outliers": n_outliers,
+        "rolling_unseen_pct_mean": float(rolling_df["unseen_pct"].mean()),
+        "reweighted_clean_val_rmse": reweighted_clean_val_rmse,
         "spatial_8fold_unseen_rmse": spatial_rmse,
         "roll_opt_weights": roll_opt_weights,
         "v1_baseline": V1_BASELINE_METRICS,

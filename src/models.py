@@ -27,13 +27,14 @@ DEFAULT_CITY_PRIOR = float("inf")
 DEFAULT_LANE_PRIOR = 2.0
 DEFAULT_RIDGE_ALPHA = 1.0
 
-# Prior weights calibrated for temporal + unseen-city generalization when validate() metadata isn't used
+# Equal weights across all 5 families: models agree within ~$0.03, so equal weighting
+# eliminates simplex optimization variance across folds/splits.
 ROLL_PRIOR_WEIGHTS = {
-    "GAM_EB": 0.40,
-    "LGBM_Smooth_EB": 0.10,
-    "XGB_CUDA_EB": 0.10,
-    "CatBoost_EB": 0.10,
-    "PyTorch_GAMResNet_EB": 0.30,
+    "GAM_EB": 0.20,
+    "LGBM_Smooth_EB": 0.20,
+    "XGB_CUDA_EB": 0.20,
+    "CatBoost_EB": 0.20,
+    "PyTorch_GAMResNet_EB": 0.20,
 }
 
 
@@ -206,16 +207,17 @@ def fit_predict_all_families(
     n_folds: int = 5,
     profile: str = "standard",
     use_gpu: bool = True,
+    include_nn: bool = True,
     seed: int = 42,
     ridge_alpha: float = DEFAULT_RIDGE_ALPHA,
     city_prior: float = DEFAULT_CITY_PRIOR,
     lane_prior: float = DEFAULT_LANE_PRIOR,
 ) -> tuple[dict[str, np.ndarray], dict[str, list[np.ndarray]], dict[str, float]]:
-    """Train all 5 model families with strict K-fold OOF residuals, EB shrinkage, and Duan smearing.
+    """Train all model families with strict K-fold OOF residuals, EB shrinkage, and Duan smearing.
 
     Profiles
     --------
-    standard : Balanced configuration (3-seed bagged PyTorch GAMResNetV2 + RTX/CUDA XGBoost + LGBM/CatBoost).
+    standard : Balanced configuration (3-seed bagged PyTorch GAMResNetV2 + XGBoost + LGBM + CatBoost).
     40gb_gpu : High-VRAM multi-architecture mode (8-seed CUDA GAMResNetV2 narrow/wide + GPU CatBoost + 3-seed CUDA XGBoost + 3-seed LightGBM).
     """
     high_vram = profile == "40gb_gpu"
@@ -434,60 +436,61 @@ def fit_predict_all_families(
         ],
     )
 
-    # 5. PyTorch GAMResNetV2 anchored on ExactLMM static weights + OOF lane offset
-    gc.collect()
-    sc_mlp = StandardScaler().fit(X_tree_tr)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        nn_in = tmp / "nn_in.npz"
-        nn_out = tmp / "nn_out.npz"
-        nn_payload = {
-            "X_gam_tr": Xs_tr,
-            "X_mlp_tr": sc_mlp.transform(X_tree_tr),
-            "y_tr": y_det_tr - oof_eb_lmm,
-            "base_tr": base_time_tr + oof_eb_lmm,
-            "dist_tr": dist_tr,
-            "y_rate_tr": y_rate,
-            "folds": folds,
-            "w_init_folds": w_init_folds,
-            "use_gpu": np.array([1 if use_gpu else 0]),
-            "high_vram": np.array([1 if high_vram else 0]),
-            "n_seeds": np.array([nn_seeds]),
-            "init_alpha": np.array([ridge_alpha]),
-            "seed": np.array([seed]),
-        }
-        for i, (xs_e, xt_e) in enumerate(zip(Xs_evals, X_tree_evals)):
-            nn_payload[f"X_gam_test_{i}"] = xs_e
-            nn_payload[f"X_mlp_test_{i}"] = sc_mlp.transform(xt_e)
-        np.savez(nn_in, **nn_payload)
-        subprocess.run(
-            [sys.executable, "-m", "src._gpu_workers", "nn", str(nn_in), str(nn_out)],
-            check=True,
-        )
-        with np.load(nn_out) as nd:
-            oof_nn_det = nd["oof"].copy()
-            eval_nn_det = [nd[f"pred_{i}"].copy() for i in range(len(eval_dfs))]
-
-    oof_nn_log, eval_nn_log = _apply_duan_smearing(
-        y_log,
-        base_time_tr + oof_nn_det + oof_eb_lmm,
-        [bt + nr + eb for bt, nr, eb in zip(base_time_evals, eval_nn_det, eval_eb_lmm)],
-    )
-
     oof_log_preds = {
         "GAM_EB": oof_gam_log,
         "LGBM_Smooth_EB": oof_lgb_log,
         "XGB_CUDA_EB": oof_xgb_log,
         "CatBoost_EB": oof_cb_log,
-        "PyTorch_GAMResNet_EB": oof_nn_log,
     }
     eval_log_preds = {
         "GAM_EB": eval_gam_log,
         "LGBM_Smooth_EB": eval_lgb_log,
         "XGB_CUDA_EB": eval_xgb_log,
         "CatBoost_EB": eval_cb_log,
-        "PyTorch_GAMResNet_EB": eval_nn_log,
     }
+
+    if include_nn:
+        # 5. PyTorch GAMResNetV2 anchored on ExactLMM static weights + OOF lane offset
+        gc.collect()
+        sc_mlp = StandardScaler().fit(X_tree_tr)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            nn_in = tmp / "nn_in.npz"
+            nn_out = tmp / "nn_out.npz"
+            nn_payload = {
+                "X_gam_tr": Xs_tr,
+                "X_mlp_tr": sc_mlp.transform(X_tree_tr),
+                "y_tr": y_det_tr - oof_eb_lmm,
+                "base_tr": base_time_tr + oof_eb_lmm,
+                "dist_tr": dist_tr,
+                "y_rate_tr": y_rate,
+                "folds": folds,
+                "w_init_folds": w_init_folds,
+                "use_gpu": np.array([1 if use_gpu else 0]),
+                "high_vram": np.array([1 if high_vram else 0]),
+                "n_seeds": np.array([nn_seeds]),
+                "init_alpha": np.array([ridge_alpha]),
+                "seed": np.array([seed]),
+            }
+            for i, (xs_e, xt_e) in enumerate(zip(Xs_evals, X_tree_evals)):
+                nn_payload[f"X_gam_test_{i}"] = xs_e
+                nn_payload[f"X_mlp_test_{i}"] = sc_mlp.transform(xt_e)
+            np.savez(nn_in, **nn_payload)
+            subprocess.run(
+                [sys.executable, "-m", "src._gpu_workers", "nn", str(nn_in), str(nn_out)],
+                check=True,
+            )
+            with np.load(nn_out) as nd:
+                oof_nn_det = nd["oof"].copy()
+                eval_nn_det = [nd[f"pred_{i}"].copy() for i in range(len(eval_dfs))]
+
+        oof_nn_log, eval_nn_log = _apply_duan_smearing(
+            y_log,
+            base_time_tr + oof_nn_det + oof_eb_lmm,
+            [bt + nr + eb for bt, nr, eb in zip(base_time_evals, eval_nn_det, eval_eb_lmm)],
+        )
+        oof_log_preds["PyTorch_GAMResNet_EB"] = oof_nn_log
+        eval_log_preds["PyTorch_GAMResNet_EB"] = eval_nn_log
 
     names = list(oof_log_preds.keys())
     oof_rate_matrix = np.column_stack([np.exp(oof_log_preds[k]) * dist_tr for k in names])

@@ -35,6 +35,12 @@ def main() -> None:
         default="standard",
         help="Compute profile: 'standard' (3-seed bagged NN + CUDA XGB) or '40gb_gpu' (8-seed CUDA + GPU CatBoost).",
     )
+    parser.add_argument("--no-gpu", action="store_true", help="Force CPU execution across all learners.")
+    parser.add_argument(
+        "--skip-nn",
+        action="store_true",
+        help="Skip PyTorch GAMResNetV2 for fast CPU-only training (<45s).",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -55,7 +61,7 @@ def main() -> None:
     clean_mask = compute_huber_clean_mask(train_cov, threshold=0.25)
     clean_train = train_cov[clean_mask].copy().reset_index(drop=True)
     print(
-        f"Training V3 ensemble (profile={args.profile}) on {len(clean_train):,} clean loads "
+        f"Training V3 ensemble (profile={args.profile}, include_nn={not args.skip_nn}) on {len(clean_train):,} clean loads "
         f"(filtered {int((~clean_mask).sum())} corrupted rate outliers)."
     )
 
@@ -64,11 +70,12 @@ def main() -> None:
         [val_clean, dec_clean],
         n_folds=10,
         profile=args.profile,
-        use_gpu=True,
+        use_gpu=not args.no_gpu,
+        include_nn=not args.skip_nn,
         seed=42,
     )
 
-    # Load Roll-Validated weights from validation_metadata.json when available
+    # Load Roll-Validated weights from validation_metadata.json for diagnostic comparison
     meta_path = REPORTS_DIR / "validation_metadata.json"
     if meta_path.is_file():
         val_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -80,13 +87,9 @@ def main() -> None:
     d_tr = clean_train["distance"].to_numpy(dtype=float)
     family_names = list(oof_logs.keys())
 
-    # Shrink evenly toward Roll-prior so blend preserves 5-family diversity across equal-tier models
-    blend_weights = {
-        k: 0.5 * float(roll_weights.get(k, ROLL_PRIOR_WEIGHTS[k])) + 0.5 * ROLL_PRIOR_WEIGHTS[k]
-        for k in family_names
-    }
-    w_sum = sum(blend_weights.values())
-    blend_weights = {k: v / w_sum for k, v in blend_weights.items()}
+    # All model families agree within ~$0.03 on both Rolling and OOF CV, so equal weights
+    # eliminate unstable simplex optimization noise while preserving 5-family diversity.
+    blend_weights = {k: 1.0 / len(family_names) for k in family_names}
 
     print("\n=== 10-FOLD CLEAN OOF PERFORMANCE (V3 EXACT-LMM + LD*MI + STABILIZED TIME) ===")
     oof_rows = []
@@ -101,13 +104,13 @@ def main() -> None:
     oof_blend = blend_predictions_in_dollars(oof_logs, blend_weights, d_tr)
     m_blend = evaluate_predictions(y_tr, oof_blend)
     print(
-        f"  {'Ensemble_LORO_V3':22s} | RMSE=${m_blend['rmse']:.3f} | MAE=${m_blend['mae']:.3f} "
+        f"  {'Ensemble_Equal_V3':22s} | RMSE=${m_blend['rmse']:.3f} | MAE=${m_blend['mae']:.3f} "
         f"| logRMSE={m_blend['log_rmse']:.5f} | MAPE={m_blend['mape_pct']:.3f}%"
     )
-    oof_rows.append({"model": "Ensemble_LORO_V3", "weight": 1.0, **m_blend})
+    oof_rows.append({"model": "Ensemble_Equal_V3", "weight": 1.0, **m_blend})
     pd.DataFrame(oof_rows).to_csv(REPORTS_DIR / "final_oof_metrics.csv", index=False)
 
-    print("\nRoll-Validated Final Blend Weights:")
+    print("\nFinal Equal Blend Weights (vs noisy Roll/OOF simplex):")
     for k, w in blend_weights.items():
         print(f"  {k:22s}: {w:.4f} (roll_opt={roll_weights.get(k, 0.0):.4f}, random_oof_opt={oof_opt_weights[k]:.4f})")
 
